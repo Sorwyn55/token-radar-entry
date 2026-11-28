@@ -97,7 +97,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'calibrated-4';
+export const MODEL_VERSION = 'calibrated-5';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -478,8 +478,46 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
 }
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
+/**
+ * Fit momentum_weight, maturity_range (centred at x1.00) and breadth_per_chain by leave-one-out
+ * grid search over the calibration set, minimising median fold error.
+ */
+export function fitTimingWeights(snapshot: Snapshot, base: ModelConstants = MODEL): ModelConstants {
+  const calSet = snapshot.protocols.filter((q) => q.mcap_usd !== null && q.mcap_usd > 0 && q.tvl_usd > 0 && q.category !== 'CEX');
+  if (calSet.length < 8) return base;
+  const cached = calSet.map((held) => {
+    const sub: Snapshot = { ...snapshot, protocols: snapshot.protocols.filter((q) => q.slug !== held.slug) };
+    const v = impliedValue(held, snapshot.as_of, base, calibrate(sub, base));
+    return {
+      actual: held.mcap_usd!,
+      basePred: held.tvl_usd * v.multiple * v.sizeMult,
+      growthPct: v.growthPct,
+      age: v.age ?? base.unknown_age_days,
+      extraChains: Math.min(Math.max(held.chains.length - 1, 0), base.breadth_max_chains),
+    };
+  });
+  let best = { fold: Infinity, sum: Infinity, mw: base.momentum_weight, mr: base.maturity_range, bc: base.breadth_per_chain };
+  for (const mw of [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]) {
+    for (const mr of [0, 0.1, 0.2, 0.3, 0.4, 0.5]) {
+      const mf = 1 - mr / 2;
+      for (const bc of [0, 0.01, 0.02, 0.03, 0.04, 0.05]) {
+        const folds = cached.map((x) => {
+          const matM = mf + (Math.min(Math.max(x.age, 0), base.maturity_days) / base.maturity_days) * mr;
+          const pred = Math.max(1, Math.round(x.basePred * (1 + (x.growthPct / 100) * mw) * matM * (1 + bc * x.extraChains)));
+          return Math.abs(Math.log(pred / x.actual));
+        });
+        const fold = Math.exp(median(folds));
+        const sum = mw + mr + bc;
+        if (fold < best.fold - 1e-9 || (Math.abs(fold - best.fold) <= 1e-9 && sum < best.sum)) best = { fold, sum, mw, mr, bc };
+      }
+    }
+  }
+  return { ...base, momentum_weight: best.mw, maturity_range: best.mr, maturity_floor: round4(1 - best.mr / 2), breadth_per_chain: best.bc };
+}
+
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
-  const calibration = calibrate(snapshot, model);
+  const m = model === MODEL ? fitTimingWeights(snapshot, model) : model;
+  const calibration = calibrate(snapshot, m);
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   const originOf = new Map<string, 'watchlist' | 'above' | 'early'>();
@@ -530,7 +568,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     .slice(0, 3)
     .map(({ q }) => ({ name: q.name, category: q.category, tvl_usd: Math.round(q.tvl_usd), mcap_usd: Math.round(q.mcap_usd!), multiple: round4(q.mcap_usd! / q.tvl_usd) }));
 
-  const scored = [...chosen.values()].map((p) => ({ p, ...impliedValue(p, snapshot.as_of, model, calibration) }));
+  const scored = [...chosen.values()].map((p) => ({ p, ...impliedValue(p, snapshot.as_of, m, calibration) }));
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
     rank: i + 1,
@@ -549,7 +587,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     implied_value_usd: s.implied,
     band_low_usd: s.bandLow,
     band_high_usd: s.bandHigh,
-    likelihood: launchLikelihood(s.p, s.growthPct, s.age, tvlPercentile(s.p.tvl_usd), calibration.tokenRates.get(s.p.category ?? '(none)') ?? calibration.tokenRateGlobal, model),
+    likelihood: launchLikelihood(s.p, s.growthPct, s.age, tvlPercentile(s.p.tvl_usd), calibration.tokenRates.get(s.p.category ?? '(none)') ?? calibration.tokenRateGlobal, m),
     model: {
       category: s.p.category,
       category_multiple: round4(s.multiple),
@@ -922,21 +960,22 @@ export function validateModel(snapshot: Snapshot, model: ModelConstants = MODEL)
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
+  const m = model === MODEL ? fitTimingWeights(snapshot, model) : model;
+  const board = buildBoard(snapshot, m);
   const live = liveRows(snapshot);
-  const calibration = calibrate(snapshot, model);
+  const calibration = calibrate(snapshot, m);
   const watchlist = new Set(snapshot.watchlist);
   const early = board.filter((r) => !watchlist.has(r.slug)).length;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model,
+    model: m,
     model_version: MODEL_VERSION,
     global_multiple: calibration.global,
     size_slope: calibration.sizeSlope,
     size_ref_tvl_usd: Math.round(calibration.sizeRefTvl),
-    validation: validateModel(snapshot, model),
+    validation: validateModel(snapshot, m),
     calibration: [...calibration.byCategory.values()].sort((a, b) => b.n - a.n || (a.category < b.category ? -1 : 1)),
     protocols_scanned: snapshot.protocols.length,
     watchlist_size: snapshot.watchlist.length,

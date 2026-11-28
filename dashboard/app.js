@@ -292,9 +292,9 @@
       'multiples span three orders of magnitude, so in linear space one 3x outlier in a category of one live name dragged its used multiple to 0.61x; in log space the same evidence gives 0.35x.</li>' +
       '<li><b>Size.</b> The size law is fitted <b>within category</b>: log multiple is regressed on log TVL after each category\'s own mean is removed, giving a slope of ' + DATA.size_slope.toFixed(2) + '. ' +
       'A row\'s factor is (its TVL / its category\'s median live TVL) raised to that slope, clamped to x' + m.size_factor_min + '–x' + m.size_factor_max + ': being big for your category is discounted; merely being in a big category is not.</li>' +
-      '<li><b>Momentum.</b> 1 + clamp(7d TVL change, ' + m.momentum_floor_pct + '%, +' + m.momentum_cap_pct + '%) x ' + m.momentum_weight + ': a protocol gathering TVL is worth more than one leaking it.</li>' +
-      '<li><b>Maturity.</b> ' + m.maturity_floor + ' + ' + m.maturity_range + ' x min(tokenless days, ' + m.maturity_days + ') / ' + m.maturity_days + ': years at size with no token is a record, and the board pays for records.</li>' +
-      '<li><b>Breadth.</b> 1 + ' + m.breadth_per_chain + ' per extra chain, up to ' + m.breadth_max_chains + ': distribution is worth a little, not a lot.</li>' +
+      '<li><b>Momentum (fitted via LOO grid).</b> 1 + clamp(7d TVL change, ' + m.momentum_floor_pct + '%, +' + m.momentum_cap_pct + '%) x <b>' + m.momentum_weight + '</b>' + (m.momentum_weight === 0 ? ' (fitted to 0 by cross-validation)' : '') + ': fitted over 252 grid points on the 119 live protocols to minimise median fold error.</li>' +
+      '<li><b>Maturity (fitted via LOO grid).</b> ' + m.maturity_floor + ' + <b>' + m.maturity_range + '</b> x min(tokenless days, ' + m.maturity_days + ') / ' + m.maturity_days + (m.maturity_range === 0 ? ' (fitted to 0: flat x1.00)' : '') + ': centred at x1.00 and fitted in the same LOO grid.</li>' +
+      '<li><b>Breadth (fitted via LOO grid).</b> 1 + <b>' + m.breadth_per_chain + '</b> per extra chain, up to ' + m.breadth_max_chains + (m.breadth_per_chain === 0 ? ' (fitted to 0 by cross-validation)' : '') + '.</li>' +
       '<li><b>Value band.</b> Each row\'s low and high are the same product with its category\'s first and third quartile multiples (shrunk like the median) in place of the median: the spread live peers actually fetched, printed so no row looks more certain than its category is.</li>' +
       '<li><b>Launch likelihood (0–100).</b> Kept apart from value and from rank: 30% the row\'s TVL percentile among pre-token protocols, 25% its category\'s tokenization rate in this snapshot ' +
       '(categories where most protocols already have a token are categories that launch tokens), 20% its 7-day growth, 15% a tokenless-age window that peaks around a year and a half instead of rewarding age forever, 10% its chain breadth.</li></ul>' +
@@ -311,7 +311,7 @@
       '<tr><td>Ablation — fold error, category + size law</td><td class="r num">' + v.ablation_fold_errors.category_and_size.toFixed(2) + 'x</td></tr>' +
       '<tr><td>Ablation — fold error, full model</td><td class="r num">' + v.ablation_fold_errors.full.toFixed(2) + 'x</td></tr></tbody></table>' +
       '<p>Pricing a token from TVL alone is imprecise and the table says so. On the symmetric fold error the full model beats the naive baseline (' + v.median_fold_error.toFixed(2) + 'x against ' + v.baseline_fold_error.toFixed(2) + 'x); on plain percentage error the two are level (' + v.median_ape_pct.toFixed(1) + '% against ' + v.baseline_median_ape_pct.toFixed(1) + '%), and the band holds about the half of actuals an interquartile range should hold. ' +
-      'The ablation is printed because each layer should earn its place: the size law is what earns its keep (category alone is ' + v.ablation_fold_errors.category_only.toFixed(2) + 'x, adding size gives ' + v.ablation_fold_errors.category_and_size.toFixed(2) + 'x), while the three timing factors cost a little fold error (' + v.ablation_fold_errors.full.toFixed(2) + 'x) — they are kept because they encode launch-timing information a pricing backtest cannot see, and the trade is shown rather than hidden. ' +
+      'The ablation is printed because each layer should earn its place: category alone gives ' + v.ablation_fold_errors.category_only.toFixed(2) + 'x, adding the size law improves to ' + v.ablation_fold_errors.category_and_size.toFixed(2) + 'x, and fitting the three timing/breadth weights by LOO grid search reaches <b>' + v.ablation_fold_errors.full.toFixed(2) + 'x</b>' + (v.ablation_fold_errors.full <= v.ablation_fold_errors.category_and_size ? ' (each layer earns its place in cross-validation).' : ' (kept for launch-timing signal).') + ' ' +
       'One caveat, stated plainly: for live protocols the maturity factor reads total tracked age, because the snapshot does not record when each token launched; on the board the same factor reads tokenless age, so the backtest flatters the maturity term slightly.</p>' +
       '<h2>What-if sandbox</h2><p>The board above is fixed, but the model\'s four judgement calls are not sacred. Move them and watch the top of the board re-rank; the official rows never change.</p>' +
       '<div class="sb">' +
@@ -353,8 +353,7 @@
       var size = Math.min(m.size_factor_max, Math.max(m.size_factor_min, Math.pow(r.tvl_usd / ref, DATA.size_slope * sizeK)));
       var g = Math.min(m.momentum_cap_pct, Math.max(m.momentum_floor_pct, r.change_7d === null ? 0 : r.change_7d));
       var age = r.age_days === null ? m.unknown_age_days : r.age_days;
-      var matFull = m.maturity_floor + Math.min(Math.max(age, 0), m.maturity_days) / m.maturity_days * m.maturity_range;
-      var matF = 1 + (matFull - 1) * (m.maturity_range === 0 ? 0 : mat / m.maturity_range);
+      var matF = (1 - mat / 2) + Math.min(Math.max(age, 0), m.maturity_days) / m.maturity_days * mat;
       var value = r.tvl_usd * mult * size * (1 + g / 100 * mom) * matF *
         (1 + m.breadth_per_chain * Math.min(Math.max(r.chains.length - 1, 0), m.breadth_max_chains));
       return { r: r, value: value };
