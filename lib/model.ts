@@ -663,6 +663,48 @@ function bridgeOriginFor(p: SnapshotProtocol, chain: string): string {
 /** The deepening step with its ledger: its gas, its extra capital, the gas to exit its second leg. */
 interface Deepen { step: FarmStep; gasUsd: number; extraCapital: number; exitGasUsd: number; secondChain: string | null }
 
+/** The asset to prepare for step 1, derived from the protocol's category and origin chain. */
+function prepAssetFor(c: string, origin: string): string {
+  if (c.includes('lend')) return 'USDC';
+  if (isColl(c)) return 'ETH or a liquid staking token';
+  if (c.includes('dex')) return 'USDC and ETH (50/50)';
+  if (c.includes('bridge')) return 'USDC';
+  if (c.includes('restak')) return 'a liquid staking token';
+  if (c.includes('staking')) return 'the native staking asset';
+  if (c.includes('perpetual') || c.includes('derivative') || c.includes('option') || c.includes('basis')) return 'USDC (half spot, half margin)';
+  if (c.includes('insurance')) return 'USDC for the cover premium';
+  if (c.includes('curator') || c.includes('allocator') || c.includes('yield')) return 'vault deposit assets';
+  if (c.includes('prediction')) return 'USDC for market positions';
+  return 'USDC';
+}
+
+/** Category-specific holding and monitoring rules for step 5. */
+function holdStepFor(p: SnapshotProtocol, cat: string, chain: string, second: string | null, hold: number, totalCapital: number): FarmStep {
+  const cap = money(totalCapital);
+  const where = second ? `${chain} and ${second}` : chain;
+  if (cat.includes('bridge')) return { text: `Cross small USDC tranches via ${p.name} every two weeks over ${hold} days; bridges hold no TVL, so two-way flow is the signal.`, cost: 'crossed funds return; only gas is spent', time: `${hold} days of periodic crossings` };
+  if (cat.includes('insurance')) return { text: `Hold the ${p.name} policy on ${where} until expiry; cancelling cover early forfeits the underwriting record.`, cost: `the ${cap} premium total is spent either way`, time: 'until the policy expires' };
+  if (cat.includes('staking') || cat.includes('restak')) return { text: `Keep the ${p.name} receipt token untouched on ${where} for ${hold} days so weekly snapshots count it; allow days for unbonding.`, cost: `the ${cap} stays staked`, time: `${hold} days, plus unbonding at exit` };
+  if (cat.includes('lend') || isColl(cat)) return { text: `Keep collateral and borrow open on ${p.name} (${where}) for ${hold} days, holding LTV conservative to avoid liquidation.`, cost: `the ${cap} stays in the position`, time: `${hold} days` };
+  if (cat.includes('dex')) return { text: `Leave the ${p.name} LP position on ${where} untouched for ${hold} days so fees and snapshot weight accrue across cycles.`, cost: `the ${cap} stays in the position`, time: `${hold} days` };
+  if (cat.includes('perpetual') || cat.includes('derivative') || cat.includes('option') || cat.includes('basis')) return { text: `Maintain the hedged ${p.name} leg on ${where} for ${hold} days, checking funding rates weekly so carry stays near flat.`, cost: `the ${cap} stays in the position`, time: `${hold} days` };
+  if (cat.includes('curator') || cat.includes('allocator') || cat.includes('yield')) return { text: `Hold ${p.name} vault shares on ${where} for ${hold} days so multi-week TVL snapshots register the deposit.`, cost: `the ${cap} stays in the position`, time: `${hold} days` };
+  return { text: `Keep the ${p.name} position active on ${where} for ${hold} days so multiple weekly snapshots record it.`, cost: `the ${cap} stays in the position`, time: `${hold} days` };
+}
+
+/** Category-specific claim venue and unwind step for step 6. */
+function claimExitText(p: SnapshotProtocol, cat: string, chain: string, second: string | null, origin: string): string {
+  const where = second ? `${chain} and ${second}` : chain;
+  if (cat.includes('lend') || isColl(cat)) return `Claim accrued incentives on ${p.name}'s ${where} lending dashboard, repay the borrow leg in full, then withdraw collateral.`;
+  if (cat.includes('dex')) return `Harvest pool fees and LP incentives in ${p.name}'s ${where} pool UI, then remove liquidity and reconcile impermanent loss.`;
+  if (cat.includes('staking') || cat.includes('restak')) return `Claim staking rewards on ${p.name}'s ${where} interface and queue the unstake early enough to clear the unbonding window.`;
+  if (cat.includes('bridge')) return `Verify both ${origin} and ${chain} receipts in ${p.name}'s transfer history to confirm zero stranded funds, then claim any bridge rebates.`;
+  if (cat.includes('insurance')) return `Confirm policy settlement on ${p.name}'s ${where} cover dashboard and check its underwriting rewards tab once the term ends.`;
+  if (cat.includes('perpetual') || cat.includes('derivative') || cat.includes('option') || cat.includes('basis')) return `Close the perpetual and spot hedge on ${p.name}, settle funding and trading rebates on its rewards tab, then withdraw margin.`;
+  if (cat.includes('curator') || cat.includes('allocator') || cat.includes('yield')) return `Check ${p.name}'s ${where} vault tab for accrued incentives, then redeem vault shares back to underlying capital.`;
+  return `Claim any earned incentives on ${p.name}'s ${where} app, then unwind the position back to ${chain}.`;
+}
+
 function money(n: number): string {
   return n >= 100 ? `$${Math.round(n)}` : `$${n.toFixed(2)}`;
 }
@@ -789,44 +831,20 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
     : growthPct <= -20
       ? `Repeat the qualifying action once a week, kept small while its TVL is falling (${weeklyVerbFor(p)}), so the wallet never looks one-and-done.`
       : `Repeat one qualifying action every week (${weeklyVerbFor(p)}) so the wallet never looks one-and-done.`;
-  const holdStep: FarmStep = cat.includes('bridge')
-    ? {
-        text: `Keep crossing small amounts through ${p.name} every couple of weeks for ${hold} days; a bridge holds no position, so regular traffic in both directions is the record.`,
-        cost: 'the amounts come back across; only the gas is spent',
-        time: `${hold} days of occasional crossings`,
-      }
-    : cat.includes('insurance')
-      ? {
-          text: `Keep the cover until it expires; a policy held to term is the whole record, and cancelling early is the one move that erases it.`,
-          cost: `the ${money(totalCapital)} premium total is spent either way`,
-          time: 'until the policy expires',
-        }
-      : cat.includes('staking') || cat.includes('restak')
-        ? {
-            text: `Hold the stake for at least ${hold} days so the activity is counted in more than one weekly snapshot; if you exit afterwards, start the unstake early, because unbonding takes days, not minutes.`,
-            cost: `the ${money(totalCapital)} stays staked`,
-            time: `${hold} days, plus the unbonding period at exit`,
-          }
-        : {
-            text: `Hold the position for at least ${hold} days so the activity is counted in more than one weekly snapshot.`,
-            cost: `the ${money(totalCapital)} stays in the position`,
-            time: `${hold} days`,
-          };
-  const exitLine = cat.includes('lend') || isColl(cat)
-    ? 'Repay what you borrowed before you withdraw collateral, or the exit will fail.'
-    : cat.includes('dex')
-      ? 'Remove the LP position and check what impermanent loss did to the pair before you count the result.'
-      : cat.includes('staking') || cat.includes('restak')
-        ? 'Start the unstake in time for the unbonding period; do not expect the funds back the same day.'
-        : 'Then write the wallet, dates and transactions into a farm log.';
+  const origin = bridgeOriginFor(p, chain);
+  const asset = prepAssetFor(cat, origin);
+  const holdStep = holdStepFor(p, cat, chain, deep.secondChain, hold, totalCapital);
+  const step1Text = cat.includes('bridge')
+    ? `Stage ${money(capital)} of ${asset} on ${origin} for ${p.name} (crosses to ${chain} at ${money(gas)}/tx) and budget about ${money(totalGas)} of gas across the plan.`
+    : deep.extraCapital > 0
+      ? `Stage ${money(capital)} of ${asset} on ${chain} for ${p.name} plus ${money(deep.extraCapital)} on ${deep.secondChain} (${sameFamily(chain, deep.secondChain!) ? 'same address' : 'separate wallet'}), with about ${money(totalGas)} of gas budgeted.`
+      : `Stage ${money(capital)} of ${asset} on ${chain} for ${p.name} (${p.chains.length} chain${p.chains.length === 1 ? '' : 's'}, ${money(gas)}/tx) and budget about ${money(totalGas)} of gas up front.`;
   const exitCost = cat.includes('insurance')
     ? `across the whole plan about ${money(totalGas)} of gas is spent for good, exit included; the ${money(totalCapital)} premium total does not come back — it bought the cover`
     : `across the whole plan about ${money(totalGas)} of gas is spent for good, exit included; the ${money(totalCapital)} of capital comes back if prices stand still`;
   return [
     {
-      text: deep.extraCapital > 0
-        ? `Fund a wallet on ${chain} with ${money(capital)} (plus ${money(deep.extraCapital)} for the ${deep.secondChain} leg) and about ${money(totalGas)} of gas for the whole plan, budgeted up front, and keep its seed phrase offline.`
-        : `Fund one wallet on ${chain} with ${money(capital)} to farm with, plus about ${money(totalGas)} of gas money kept beside it — the whole plan's gas, budgeted up front — and keep its seed phrase offline.`,
+      text: step1Text,
       cost: `about ${money(gas)} of gas to fund and set up`,
       time: '10 minutes',
     },
@@ -843,7 +861,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
     },
     holdStep,
     {
-      text: `Before you withdraw, open ${p.name}'s own points or rewards page and claim only from the link it publishes. ${exitLine}`,
+      text: claimExitText(p, cat, chain, deep.secondChain, origin),
       cost: exitCost,
       time: '15 minutes',
     },
