@@ -82,3 +82,35 @@ ol.steps li{margin:0 0 9px}
 table.cal th{position:static}
 footer{color:var(--faint);font-size:12.5px;margin-top:16px;max-width:90ch}
 .empty{padding:26px;text-align:center;color:var(--dim);border:1px solid var(--line);background:var(--panel)}
+
+/* sweep scatter */
+.scopewrap{border:1px solid var(--line);border-top:none;background:var(--panel);padding:10px 12px 6px}
+#scope{display:block;width:100%;height:260px;cursor:crosshair}
+.scopehint{color:var(--faint);font-size:12px;padding:4px 2px 6px}
+
+/* controls extras */
+.csvbtn{background:var(--bg);color:var(--acc);border:1px solid var(--line2);padding:7px 11px;font:600 12.5px var(--sans);border-radius:3px;cursor:pointer}
+.csvbtn:hover{border-color:var(--acc)}
+
+/* likelihood meter + value band sub-line */
+.lh{font-size:13px;color:var(--ink)}
+.meter{display:inline-block;width:64px;height:6px;background:var(--acc-dim);border-radius:3px;margin-left:8px;vertical-align:2px;overflow:hidden}
+.meter i{display:block;height:100%;background:var(--acc);border-radius:3px}
+td .sub.num{color:var(--faint);font-size:11px}
+
+/* detail: band bar + factor bars */
+.bandbar{margin:12px 0 4px}
+.btrack{position:relative;display:block;height:8px;background:var(--acc-dim);border-radius:4px}
+.btrack i{position:absolute;inset:0;background:linear-gradient(90deg,rgba(87,227,137,.12),rgba(87,227,137,.4),rgba(87,227,137,.12));border-radius:4px}
+.btrack em{position:absolute;top:-3px;width:2px;height:14px;background:#eef7ee;border-radius:1px}
+.bandbar .bl{color:var(--faint);font-size:11.5px}
+.bandbar .bl.r{float:right}
+.fbars{margin:10px 0 2px}
+.fbar{display:flex;align-items:center;gap:8px;margin:4px 0;font-size:12px}
+.fbar .fl{width:74px;color:var(--dim);font-family:var(--mono);text-transform:uppercase;font-size:10.5px;letter-spacing:.06em}
+.fbar .ftrack{flex:0 0 130px;height:6px;background:var(--panel);border:1px solid var(--line);border-radius:3px;overflow:hidden}
+.fbar .ftrack i{display:block;height:100%}
+.fbar .ftrack i.up{background:var(--acc)}
+.fbar .ftrack i.down{background:var(--amber)}
+.fbar .fv{width:52px;color:var(--ink)}
+.fbar .fn{color:var(--faint)}
