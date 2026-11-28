@@ -97,7 +97,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'calibrated-3';
+export const MODEL_VERSION = 'calibrated-4';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -157,6 +157,8 @@ export interface BoardRow {
   };
   farm_steps: string[];
   comps: LiveComp[];
+  /** How the row reached the board: a watchlist slug, an above-floor find, or an early find. */
+  origin: 'watchlist' | 'above' | 'early';
 }
 
 /** The dashboard's view of one row: the board row's figures, its factors and its farm plan. */
@@ -182,6 +184,7 @@ export interface RadarRow {
   maturity_multiplier: number;
   breadth_multiplier: number;
   watchlist: boolean;
+  origin: 'watchlist' | 'above' | 'early';
   farm_steps: string[];
   /** The nearest live-token protocols, named: the market evidence behind this row's multiple. */
   comps: LiveComp[];
@@ -190,7 +193,10 @@ export interface RadarRow {
 /** A named live-token comparable: a protocol that already trades, close to a board row. */
 export interface LiveComp {
   name: string;
+  category: string | null;
+  tvl_usd: number;
   mcap_usd: number;
+  /** Raw market-cap / TVL, the same figure the Live tab prints for this protocol (unclamped). */
   multiple: number;
 }
 
@@ -205,6 +211,12 @@ export interface ValidationResult {
   band_coverage_pct: number;
   /** The naive baseline's median error: TVL x the global median multiple, nothing else. */
   baseline_median_ape_pct: number;
+  /** Median fold error of the full model: exp(median |ln(prediction / actual)|), as a multiple. */
+  median_fold_error: number;
+  /** The naive baseline's median fold error, same definition. */
+  baseline_fold_error: number;
+  /** Median fold errors of stripped-down variants, same backtest: what each layer buys. */
+  ablation_fold_errors: { naive: number; category_only: number; category_and_size: number; full: number };
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -295,6 +307,10 @@ export interface Calibration {
   sizeRefTvl: number;
   /** The snapshot-wide share of protocols that already have a token, smoothed. */
   tokenRateGlobal: number;
+  /** Smoothed tokenization rate for EVERY category in the snapshot, including categories with
+   * no live name at all — a category where nothing has ever launched must score low, not fall
+   * back to the market average. */
+  tokenRates: Map<string, number>;
 }
 
 /**
@@ -313,6 +329,7 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
   let liveTotal = 0;
   let preTotal = 0;
   const preByCategory = new Map<string, number>();
+  const tokByCategory = new Map<string, number>();
   for (const p of snapshot.protocols) {
     const key = p.category ?? '(none)';
     if (isPreToken(p)) {
@@ -320,6 +337,7 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
       preByCategory.set(key, (preByCategory.get(key) ?? 0) + 1);
       continue;
     }
+    tokByCategory.set(key, (tokByCategory.get(key) ?? 0) + 1);
     // The calibration set is the dashboard's Live set: live tokens, CEX excluded. An exchange's
     // platform-coin ratio prices an exchange, not a protocol launch, and it used to leak in here
     // while the Live tab hid it — the two sets are now one set by construction.
@@ -345,9 +363,15 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
   const globalQ3 = ratios.length > 0 ? quantile(sortedRatios, 0.75) : global * 2;
   // Geometric shrinkage: multiples are ratios spanning orders of magnitude, so the pull toward
   // the market figure happens in log space. In linear space a single 3x name in a category of
-  // one dragged the used multiple to 0.61x; in log space the same evidence gives 0.31x.
+  // one dragged the used multiple to 0.61x; in log space the same evidence gives 0.35x.
   const shrinkLog = (n: number, value: number, center: number): number =>
     Math.exp((n * Math.log(value) + model.shrink_k * Math.log(center)) / (n + model.shrink_k));
+  const tokenRates = new Map<string, number>();
+  for (const key of new Set([...tokByCategory.keys(), ...preByCategory.keys()])) {
+    const tok = tokByCategory.get(key) ?? 0;
+    const pre = preByCategory.get(key) ?? 0;
+    tokenRates.set(key, round4((tok + 2) / (tok + pre + 4)));
+  }
   const byCategory = new Map<string, CalibrationRow>();
   for (const [category, list] of perCategory) {
     const srt = [...list].sort((a, b) => a - b);
@@ -360,7 +384,7 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
       q1_multiple: round4(shrinkLog(list.length, quantile(srt, 0.25), globalQ1)),
       q3_multiple: round4(shrinkLog(list.length, quantile(srt, 0.75), globalQ3)),
       ref_tvl_usd: Math.round(median(perCategoryTvl.get(category)!)),
-      token_rate: round4((list.length + 2) / (list.length + pre + 4)),
+      token_rate: tokenRates.get(category) ?? round4((list.length + 2) / (list.length + pre + 4)),
     });
   }
   // The size law, within category: demean log TVL and log multiple per category, then pool.
@@ -380,8 +404,9 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
     if (count >= 8 && sxx > 0) sizeSlope = Math.max(-1, Math.min(0.25, sxy / sxx));
   }
   const sizeRefTvl = calTvls.length > 0 ? median(calTvls) : 1;
-  const tokenRateGlobal = round4((liveTotal + 2) / (liveTotal + preTotal + 4));
-  return { global: round4(global), globalQ1: round4(globalQ1), globalQ3: round4(globalQ3), byCategory, sizeSlope: round4(sizeSlope), sizeRefTvl, tokenRateGlobal };
+  const tokTotal = [...tokByCategory.values()].reduce((a, b) => a + b, 0);
+  const tokenRateGlobal = round4((tokTotal + 2) / (tokTotal + preTotal + 4));
+  return { global: round4(global), globalQ1: round4(globalQ1), globalQ3: round4(globalQ3), byCategory, sizeSlope: round4(sizeSlope), sizeRefTvl, tokenRateGlobal, tokenRates };
 }
 
 /** The factors, the implied value and the value band one protocol gets under `model` and `calibration`. */
@@ -457,11 +482,12 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   const calibration = calibrate(snapshot, model);
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
+  const originOf = new Map<string, 'watchlist' | 'above' | 'early'>();
   // The watchlist is the floor: every slug. The board's coverage is the gate's row and is never
   // gambled on a missing record.
   for (const slug of snapshot.watchlist) {
     const p = index.get(slug);
-    if (p !== undefined) chosen.set(slug, p);
+    if (p !== undefined) { chosen.set(slug, p); originOf.set(slug, 'watchlist'); }
   }
   // Above the floor, the board adds every rankable pre-token protocol the watchlist missed —
   // except the structural records: canonical bridges, bridge and liquid-staking products are
@@ -472,14 +498,14 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   const above = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && addable(p) && p.tvl_usd >= snapshot.floor_usd)
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
-  for (const p of above) chosen.set(p.slug, p);
+  for (const p of above) { chosen.set(p.slug, p); originOf.set(p.slug, 'above'); }
   // The early radar: pre-token protocols below the watchlist floor, by TVL, capped. Never a
   // replacement for a watchlist row: a chosen protocol stays chosen.
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && addable(p) && p.tvl_usd < snapshot.floor_usd)
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
     .slice(0, EARLY_ROWS);
-  for (const p of early) chosen.set(p.slug, p);
+  for (const p of early) { chosen.set(p.slug, p); originOf.set(p.slug, 'early'); }
 
   // TVL percentiles across the whole rankable pre-token universe: the likelihood score's yardstick.
   const universeTvls = snapshot.protocols.filter(isRankable).map((p) => p.tvl_usd).sort((a, b) => a - b);
@@ -502,7 +528,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     }))
     .sort((a, b) => a.score - b.score)
     .slice(0, 3)
-    .map(({ q }) => ({ name: q.name, mcap_usd: Math.round(q.mcap_usd!), multiple: round4(Math.min(5, Math.max(0.005, q.mcap_usd! / q.tvl_usd))) }));
+    .map(({ q }) => ({ name: q.name, category: q.category, tvl_usd: Math.round(q.tvl_usd), mcap_usd: Math.round(q.mcap_usd!), multiple: round4(q.mcap_usd! / q.tvl_usd) }));
 
   const scored = [...chosen.values()].map((p) => ({ p, ...impliedValue(p, snapshot.as_of, model, calibration) }));
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -523,7 +549,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     implied_value_usd: s.implied,
     band_low_usd: s.bandLow,
     band_high_usd: s.bandHigh,
-    likelihood: launchLikelihood(s.p, s.growthPct, s.age, tvlPercentile(s.p.tvl_usd), calibration.byCategory.get(s.p.category ?? '(none)')?.token_rate ?? calibration.tokenRateGlobal, model),
+    likelihood: launchLikelihood(s.p, s.growthPct, s.age, tvlPercentile(s.p.tvl_usd), calibration.tokenRates.get(s.p.category ?? '(none)') ?? calibration.tokenRateGlobal, model),
     model: {
       category: s.p.category,
       category_multiple: round4(s.multiple),
@@ -537,6 +563,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     },
     farm_steps: farmSteps(s.p, s.age, s.growthPct).map(stepText),
     comps: compsFor(s.p),
+    origin: originOf.get(s.p.slug) ?? 'early',
   }));
 }
 
@@ -603,46 +630,51 @@ function holdDaysFor(age: number | null): number {
 function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
-  if (c.includes('cdp') || c.includes('collateral')) return `Deposit $${capital} of ETH or a liquid staking token as collateral in ${name} on ${chain} and mint a small amount of its stablecoin against it.`;
-  if (c.includes('lend')) return `Supply $${capital} of USDC to ${name} on ${chain}, then borrow about $${Math.round(capital / 3)} of a second asset against it so both sides of the market see the wallet.`;
-  if (c.includes('dex')) return `Provide $${capital} split between USDC and ETH in ${name}'s main pool on ${chain} and leave the LP position untouched.`;
-  if (c.includes('bridge')) { const origin = chain === 'Ethereum' ? 'Arbitrum' : 'Ethereum'; return `Bridge $${capital} of USDC from ${origin} to ${chain} through ${name}, then use the bridged funds in one app on the far side.`; }
-  if (c.includes('restak')) return `Restake $${capital} of a liquid staking token through ${name} on ${chain} and keep the receipt token in the same wallet.`;
-  if (c.includes('staking')) return `Stake $${capital} of the chain's staking asset through ${name} on ${chain} and keep the receipt token in the same wallet.`;
-  if (c.includes('perpetual') || c.includes('derivative') || c.includes('option')) return `Deposit $${capital} of USDC as margin on ${name}; buy $${Math.round(capital / 2)} of the underlying spot and short the same amount in its perpetual market, so the pair is hedged while the wallet still trades.`;
-  if (c.includes('prediction')) return `Fund $${capital} and take one position on each side of a liquid market on ${name} over the month.`;
-  if (c.includes('yield') && c.includes('aggregator')) return `Deposit $${capital} into the highest-TVL ${name} vault on ${chain} and leave the vault shares in the wallet.`;
-  if (c.includes('yield')) return `Deposit $${capital} into ${name}'s main vault on ${chain} and leave the shares in the wallet.`;
-  if (c.includes('curator') || c.includes('allocator')) return `Deposit $${capital} into a curated ${name} vault on ${chain} and keep the vault shares.`;
-  if (c.includes('stable')) return `Mint or deposit $${capital} of the stable asset through ${name} on ${chain} and hold it in the wallet.`;
-  if (c.includes('rwa')) return `Mint $${capital} of ${name}'s yield asset on ${chain} and hold it in the wallet.`;
-  if (c.includes('insurance')) return `Buy $${capital} of cover from ${name} on ${chain} and keep the policy until it expires.`;
-  if (c.includes('basis')) return `Open the $${capital} basis position ${name} offers on ${chain}: the spot leg and the hedge leg in the same session.`;
-  if (c.includes('launchpad')) return `Commit $${capital} to one live raise on ${name} and keep the allocation record.`;
-  return `Deposit $${capital} of USDC into ${name} on ${chain} and keep the position open.`;
+  if (c.includes('cdp') || c.includes('collateral')) return `Deposit ${money(capital)} of ETH or a liquid staking token as collateral in ${name} on ${chain} and mint a small amount of its stablecoin against it.`;
+  if (c.includes('lend')) return `Supply ${money(capital)} of USDC to ${name} on ${chain}, then borrow about ${money(Math.round(capital / 3))} of a second asset against it so both sides of the market see the wallet.`;
+  if (c.includes('dex')) return `Provide ${money(capital)} split between USDC and ETH in ${name}'s main pool on ${chain} and leave the LP position untouched.`;
+  if (c.includes('bridge')) { const origin = p.chains.find((x) => x !== chain) ?? (chain === 'Ethereum' ? 'Arbitrum' : 'Ethereum'); return `Bridge ${money(capital)} of USDC from ${origin} to ${chain} through ${name}, then use the bridged funds in one app on the far side.`; }
+  if (c.includes('restak')) return `Restake ${money(capital)} of a liquid staking token through ${name} on ${chain} and keep the receipt token in the same wallet.`;
+  if (c.includes('staking')) return `Stake ${money(capital)} of the chain's staking asset through ${name} on ${chain} and keep the receipt token in the same wallet.`;
+  if (c.includes('perpetual') || c.includes('derivative') || c.includes('option')) return `Split ${money(capital)} on ${name}: half buys the underlying spot, half stays as USDC margin, and short the spot amount in its perpetual market, so the pair is hedged while the wallet still trades.`;
+  if (c.includes('prediction')) return `Fund ${money(capital)} and take one position on each side of a liquid market on ${name} over the month.`;
+  if (c.includes('yield') && c.includes('aggregator')) return `Deposit ${money(capital)} into the highest-TVL ${name} vault on ${chain} and leave the vault shares in the wallet.`;
+  if (c.includes('yield')) return `Deposit ${money(capital)} into ${name}'s main vault on ${chain} and leave the shares in the wallet.`;
+  if (c.includes('curator') || c.includes('allocator')) return `Deposit ${money(capital)} into a curated ${name} vault on ${chain} and keep the vault shares.`;
+  if (c.includes('stable')) return `Mint or deposit ${money(capital)} of the stable asset through ${name} on ${chain} and hold it in the wallet.`;
+  if (c.includes('rwa')) return `Mint ${money(capital)} of ${name}'s yield asset on ${chain} and hold it in the wallet.`;
+  if (c.includes('insurance')) return `Buy ${money(capital)} of cover from ${name} on ${chain} and keep the policy until it expires.`;
+  if (c.includes('basis')) return `Open the ${money(capital)} basis position ${name} offers on ${chain}: the spot leg and the hedge leg in the same session.`;
+  if (c.includes('launchpad')) return `Commit ${money(capital)} to one live raise on ${name} and keep the allocation record.`;
+  return `Deposit ${money(capital)} of USDC into ${name} on ${chain} and keep the position open.`;
 }
 
 /** The category's second, deepening action, with its own true cost and time. */
-function deepenFor(p: SnapshotProtocol, startChain: string): FarmStep {
+function deepenFor(p: SnapshotProtocol, startChain: string): { step: FarmStep; gasUsd: number; extraCapital: number } {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
   const gas = gasFor(startChain);
   const base = { cost: `about ${money(gas * 2)} of gas, no new capital`, time: '10 minutes, in the second week' };
-  if (c.includes('lend') || c.includes('cdp')) return { text: `Repay and re-borrow once so the wallet shows a full lending cycle on ${name}, then restore the position.`, ...base };
-  if (c.includes('dex') || c.includes('yield')) return { text: `Claim any rewards ${name} shows and restake them into the same pool instead of selling.`, ...base };
-  if (c.includes('bridge')) return { text: `Bridge a smaller amount back through ${name} a week later, so the wallet shows traffic in both directions.`, ...base };
-  if (c.includes('staking') || c.includes('restak')) return { text: `Start one unstake on ${name} and restake it when it lands, so the wallet is not deposit-only; start it early, because unstaking waits out the chain's unbonding period.`, cost: base.cost, time: 'the unbonding period, days on most chains' };
-  if (c.includes('perpetual') || c.includes('derivative')) return { text: `Close the hedge after a week and reopen it once, so the wallet shows repeat trading volume on ${name}.`, ...base };
+  const plain = (step: FarmStep): { step: FarmStep; gasUsd: number; extraCapital: number } => ({ step, gasUsd: gas * 2, extraCapital: 0 });
+  if (c.includes('lend') || c.includes('cdp')) return plain({ text: `Repay and re-borrow once so the wallet shows a full lending cycle on ${name}, then restore the position.`, ...base });
+  if (c.includes('dex') || c.includes('yield')) return plain({ text: `Claim any rewards ${name} shows and restake them into the same pool instead of selling.`, ...base });
+  if (c.includes('bridge')) return plain({ text: `Bridge a smaller amount back through ${name} a week later, so the wallet shows traffic in both directions.`, ...base });
+  if (c.includes('staking') || c.includes('restak')) return plain({ text: `Start one unstake on ${name} and restake it when it lands, so the wallet is not deposit-only; start it early, because unstaking waits out the chain's unbonding period.`, cost: base.cost, time: 'the unbonding period, days on most chains' });
+  if (c.includes('perpetual') || c.includes('derivative')) return plain({ text: `Close the hedge after a week and reopen it once, so the wallet shows repeat trading volume on ${name}.`, ...base });
   if (p.chains.length > 1) {
     const second = p.chains.find((x) => x !== startChain) ?? startChain;
     const quarter = Math.max(25, Math.round(capitalFor(p) / 4));
     return {
-      text: `Repeat the core action with ${money(quarter)} on ${second}, so the wallet is active on two of ${name}'s ${p.chains.length} chains.`,
-      cost: `${money(quarter)} of new capital and about ${money(gasFor(second) * 2)} of gas on ${second}`,
-      time: '10 minutes, in the second week',
+      step: {
+        text: `Repeat the core action with ${money(quarter)} on ${second}, so the wallet is active on two of ${name}'s ${p.chains.length} chains.`,
+        cost: `${money(quarter)} of new capital and about ${money(gasFor(second) * 2)} of gas on ${second}`,
+        time: '10 minutes, in the second week',
+      },
+      gasUsd: gasFor(second) * 2,
+      extraCapital: quarter,
     };
   }
-  return { text: `Vote or sign in once on ${name}'s own governance or community page if it has one, and keep the record.`, ...base };
+  return plain({ text: `Vote or sign in once on ${name}'s own governance or community page if it has one, and keep the record.`, ...base });
 }
 
 /** The weekly qualifying action for a category, in the words of the action itself. */
@@ -673,7 +705,10 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
   const weeklyCost = Math.max(0.5, gas * 2) * (twice ? 2 : 1);
   const weeks = Math.max(4, Math.round(hold / 7));
   const deep = deepenFor(p, chain);
-  const totalGas = gas * 5 + weeklyCost * weeks;
+  // The plan's gas total is the sum of its own steps: setup (step 1), the core action (step 2,
+  // two transactions), the deepening step at ITS chain's price (step 3), the weekly cadence
+  // (step 4) and one exit transaction (step 6). Nothing is priced on a chain it does not use.
+  const totalGas = gas + gas * 2 + deep.gasUsd + weeklyCost * weeks + gas;
   const core = actionFor(p, capital, chain) + (p.chains.length > 1
     ? chain !== home
       ? ` Its home chain is ${home}, but the same position on ${chain} costs about ${money(gas)} a transaction instead of ${money(gasFor(home))}, so the plan runs there.`
@@ -715,18 +750,21 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
       : cat.includes('staking') || cat.includes('restak')
         ? 'Start the unstake in time for the unbonding period; do not expect the funds back the same day.'
         : 'Then write the wallet, dates and transactions into a farm log.';
+  const exitCost = cat.includes('insurance')
+    ? `across the whole plan about ${money(totalGas)} of gas is spent for good, exit included; the ${money(capital)} premium does not come back — it bought the cover`
+    : `across the whole plan about ${money(totalGas)} of gas is spent for good, exit included; the ${money(capital + deep.extraCapital)} of capital comes back if prices stand still`;
   return [
     {
-      text: `Fund one wallet on ${chain} with ${money(capital)} to farm with, plus about ${money(gas * 3)} of gas money kept beside it, and keep its seed phrase offline.`,
+      text: `Fund one wallet on ${chain} with ${money(capital)} to farm with, plus about ${money(totalGas)} of gas money kept beside it — the whole plan's gas, budgeted up front — and keep its seed phrase offline.`,
       cost: `about ${money(gas)} of gas to fund and set up`,
       time: '10 minutes',
     },
     {
       text: core,
-      cost: `$${capital} of capital and about ${money(gas * 2)} of gas`,
+      cost: `${money(capital)} of capital and about ${money(gas * 2)} of gas`,
       time: '15 minutes to set up',
     },
-    deep,
+    deep.step,
     {
       text: cadence,
       cost: `about ${money(weeklyCost)} of gas a week`,
@@ -735,7 +773,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
     holdStep,
     {
       text: `Before you withdraw, open ${p.name}'s own points or rewards page and claim only from the link it publishes. ${exitLine}`,
-      cost: `across the whole plan about ${money(totalGas)} of gas is spent for good; the ${money(capital)} of capital comes back if prices stand still`,
+      cost: exitCost,
       time: '15 minutes',
     },
   ];
@@ -782,6 +820,7 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     maturity_multiplier: row.model.maturity_multiplier,
     breadth_multiplier: row.model.breadth_multiplier,
     watchlist: watchlist.has(row.slug),
+    origin: row.origin,
     farm_steps: row.farm_steps,
     comps: row.comps,
   };
@@ -791,13 +830,24 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
  * The model's backtest: leave-one-out cross-validation over the calibration set. Each live
  * protocol's market cap is predicted by a model fitted without it — the honest version of
  * "would this have priced the protocols that did launch?" — and the naive baseline (TVL times
- * the global median multiple, refitted the same way) is scored beside it. Medians of absolute
- * log errors, reported as percentages, so one wild protocol cannot carry the verdict.
+ * the global median multiple, refitted the same way) is scored beside it. Two error measures,
+ * named for what they are: the median absolute percentage error, and the median fold error
+ * (exp of the median absolute log error — symmetric, so predicting a quarter of the truth
+ * counts the same as predicting four times it). An ablation scores stripped-down variants in
+ * the same loop, so each layer of the model has to earn its place.
+ * One caveat, stated rather than hidden: for live protocols the maturity factor reads total
+ * tracked age, because the snapshot does not record when each token actually launched; on the
+ * board the same factor reads tokenless age. The backtest therefore flatters the maturity
+ * term slightly, and the ablation shows how much of the score survives without the extras.
  */
 export function validateModel(snapshot: Snapshot, model: ModelConstants = MODEL): ValidationResult {
   const calSet = snapshot.protocols.filter((q) => q.mcap_usd !== null && q.mcap_usd > 0 && q.tvl_usd > 0 && q.category !== 'CEX');
-  const errs: number[] = [];
-  const baseErrs: number[] = [];
+  const folds: number[] = [];
+  const apes: number[] = [];
+  const baseFolds: number[] = [];
+  const baseApes: number[] = [];
+  const catFolds: number[] = [];
+  const catSizeFolds: number[] = [];
   let within2 = 0;
   let inBand = 0;
   for (const held of calSet) {
@@ -805,21 +855,35 @@ export function validateModel(snapshot: Snapshot, model: ModelConstants = MODEL)
     const cal = calibrate(sub, model);
     const v = impliedValue(held, snapshot.as_of, model, cal);
     const actual = held.mcap_usd!;
-    errs.push(Math.abs(Math.log(v.implied / actual)));
+    folds.push(Math.abs(Math.log(v.implied / actual)));
+    apes.push(Math.abs(v.implied - actual) / actual);
     if (actual >= v.implied / 2 && actual <= v.implied * 2) within2++;
     if (actual >= v.bandLow && actual <= v.bandHigh) inBand++;
+    catFolds.push(Math.abs(Math.log((held.tvl_usd * v.multiple) / actual)));
+    catSizeFolds.push(Math.abs(Math.log((held.tvl_usd * v.multiple * v.sizeMult) / actual)));
     const others = calSet.filter((q) => q.slug !== held.slug).map((q) => Math.min(5, Math.max(0.005, q.mcap_usd! / q.tvl_usd)));
-    baseErrs.push(Math.abs(Math.log((held.tvl_usd * median(others)) / actual)));
+    const naive = held.tvl_usd * median(others);
+    baseFolds.push(Math.abs(Math.log(naive / actual)));
+    baseApes.push(Math.abs(naive - actual) / actual);
   }
   const pct = (x: number): number => Math.round(x * 10) / 10;
-  const ape = (a: number[]): number => (a.length > 0 ? pct((Math.exp(median(a)) - 1) * 100) : 0);
+  const foldOf = (a: number[]): number => (a.length > 0 ? Math.round(Math.exp(median(a)) * 100) / 100 : 0);
+  const apeOf = (a: number[]): number => (a.length > 0 ? pct(median(a) * 100) : 0);
   const n = Math.max(1, calSet.length);
   return {
     n: calSet.length,
-    median_ape_pct: ape(errs),
+    median_ape_pct: apeOf(apes),
     within_2x_pct: pct((within2 / n) * 100),
     band_coverage_pct: pct((inBand / n) * 100),
-    baseline_median_ape_pct: ape(baseErrs),
+    baseline_median_ape_pct: apeOf(baseApes),
+    median_fold_error: foldOf(folds),
+    baseline_fold_error: foldOf(baseFolds),
+    ablation_fold_errors: {
+      naive: foldOf(baseFolds),
+      category_only: foldOf(catFolds),
+      category_and_size: foldOf(catSizeFolds),
+      full: foldOf(folds),
+    },
   };
 }
 
