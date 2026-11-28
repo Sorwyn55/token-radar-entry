@@ -588,8 +588,10 @@ function chainOf(p: SnapshotProtocol): string {
  */
 function startChainFor(p: SnapshotProtocol): string {
   if (p.chains.length === 0) return 'its main chain';
-  let best = p.chains[0]!;
-  for (const c of p.chains) if (gasFor(c) < gasFor(best)) best = c;
+  const home = p.chains[0]!;
+  let best = home;
+  // Cheapest gas wins; on a tie the home chain's own family (EVM or not) wins, so one address works.
+  for (const c of p.chains) if (gasFor(c) < gasFor(best) || (gasFor(c) === gasFor(best) && sameFamily(c, home) && !sameFamily(best, home))) best = c;
   return best;
 }
 
@@ -603,6 +605,25 @@ const GAS_USD: Record<string, number> = {
 function gasFor(chain: string): number {
   return GAS_USD[chain] ?? 0.5;
 }
+
+/** Chains whose addresses are not EVM addresses: one wallet cannot span them and an EVM chain. */
+const NON_EVM = new Set(['Solana', 'Bitcoin', 'Tron', 'Sui', 'Aptos', 'Cosmos', 'Osmosis', 'Sei', 'TON', 'Near', 'Starknet', 'Cardano', 'Algorand', 'Stacks', 'Bittensor', 'Stellar', 'Tezos', 'Waves', 'Polkadot', 'ICP', 'Movement', 'Fuel']);
+function sameFamily(a: string, b: string): boolean {
+  return NON_EVM.has(a) === NON_EVM.has(b);
+}
+
+/** A collateral or CDP category; "uncollateralized" lending is plain lending. */
+function isColl(c: string): boolean {
+  return c.includes('cdp') || (c.includes('collateral') && !c.includes('uncollateral'));
+}
+
+/** The chain a bridge plan crosses from: another of the protocol's own chains. */
+function bridgeOriginFor(p: SnapshotProtocol, chain: string): string {
+  return p.chains.find((x) => x !== chain) ?? (chain === 'Ethereum' ? 'Arbitrum' : 'Ethereum');
+}
+
+/** The deepening step with its ledger: its gas, its extra capital, the gas to exit its second leg. */
+interface Deepen { step: FarmStep; gasUsd: number; extraCapital: number; exitGasUsd: number; secondChain: string | null }
 
 function money(n: number): string {
   return n >= 100 ? `$${Math.round(n)}` : `$${n.toFixed(2)}`;
@@ -630,10 +651,10 @@ function holdDaysFor(age: number | null): number {
 function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
-  if (c.includes('cdp') || c.includes('collateral')) return `Deposit ${money(capital)} of ETH or a liquid staking token as collateral in ${name} on ${chain} and mint a small amount of its stablecoin against it.`;
+  if (isColl(c)) return `Deposit ${money(capital)} of ETH or a liquid staking token as collateral in ${name} on ${chain} and mint a small amount of its stablecoin against it.`;
   if (c.includes('lend')) return `Supply ${money(capital)} of USDC to ${name} on ${chain}, then borrow about ${money(Math.round(capital / 3))} of a second asset against it so both sides of the market see the wallet.`;
   if (c.includes('dex')) return `Provide ${money(capital)} split between USDC and ETH in ${name}'s main pool on ${chain} and leave the LP position untouched.`;
-  if (c.includes('bridge')) { const origin = p.chains.find((x) => x !== chain) ?? (chain === 'Ethereum' ? 'Arbitrum' : 'Ethereum'); return `Bridge ${money(capital)} of USDC from ${origin} to ${chain} through ${name}, then use the bridged funds in one app on the far side.`; }
+  if (c.includes('bridge')) { const origin = bridgeOriginFor(p, chain); return `Bridge ${money(capital)} of USDC from ${origin} to ${chain} through ${name}, then use the bridged funds in one app on the far side.`; }
   if (c.includes('restak')) return `Restake ${money(capital)} of a liquid staking token through ${name} on ${chain} and keep the receipt token in the same wallet.`;
   if (c.includes('staking')) return `Stake ${money(capital)} of the chain's staking asset through ${name} on ${chain} and keep the receipt token in the same wallet.`;
   if (c.includes('perpetual') || c.includes('derivative') || c.includes('option')) return `Split ${money(capital)} on ${name}: half buys the underlying spot, half stays as USDC margin, and short the spot amount in its perpetual market, so the pair is hedged while the wallet still trades.`;
@@ -650,28 +671,35 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
 }
 
 /** The category's second, deepening action, with its own true cost and time. */
-function deepenFor(p: SnapshotProtocol, startChain: string): { step: FarmStep; gasUsd: number; extraCapital: number } {
+function deepenFor(p: SnapshotProtocol, startChain: string): Deepen {
   const c = (p.category ?? '').toLowerCase();
   const name = p.name;
   const gas = gasFor(startChain);
   const base = { cost: `about ${money(gas * 2)} of gas, no new capital`, time: '10 minutes, in the second week' };
-  const plain = (step: FarmStep): { step: FarmStep; gasUsd: number; extraCapital: number } => ({ step, gasUsd: gas * 2, extraCapital: 0 });
-  if (c.includes('lend') || c.includes('cdp')) return plain({ text: `Repay and re-borrow once so the wallet shows a full lending cycle on ${name}, then restore the position.`, ...base });
+  const plain = (step: FarmStep, gasUsd: number = gas * 2): Deepen => ({ step, gasUsd, extraCapital: 0, exitGasUsd: 0, secondChain: null });
+  if (c.includes('lend') || isColl(c)) return plain({ text: `Repay and re-borrow once so the wallet shows a full lending cycle on ${name}, then restore the position.`, ...base });
   if (c.includes('dex') || c.includes('yield')) return plain({ text: `Claim any rewards ${name} shows and restake them into the same pool instead of selling.`, ...base });
-  if (c.includes('bridge')) return plain({ text: `Bridge a smaller amount back through ${name} a week later, so the wallet shows traffic in both directions.`, ...base });
+  if (c.includes('bridge')) {
+    const pair = gasFor(bridgeOriginFor(p, startChain)) + gas;
+    return plain({ text: `Bridge a smaller amount back through ${name} a week later, so the wallet shows traffic in both directions.`, cost: `about ${money(pair)} of gas, no new capital`, time: base.time }, pair);
+  }
   if (c.includes('staking') || c.includes('restak')) return plain({ text: `Start one unstake on ${name} and restake it when it lands, so the wallet is not deposit-only; start it early, because unstaking waits out the chain's unbonding period.`, cost: base.cost, time: 'the unbonding period, days on most chains' });
   if (c.includes('perpetual') || c.includes('derivative')) return plain({ text: `Close the hedge after a week and reopen it once, so the wallet shows repeat trading volume on ${name}.`, ...base });
   if (p.chains.length > 1) {
-    const second = p.chains.find((x) => x !== startChain) ?? startChain;
+    const second = p.chains.filter((x) => x !== startChain).sort((a, b) => Number(!sameFamily(a, startChain)) - Number(!sameFamily(b, startChain)) || gasFor(a) - gasFor(b))[0] ?? startChain;
     const quarter = Math.max(25, Math.round(capitalFor(p) / 4));
     return {
       step: {
-        text: `Repeat the core action with ${money(quarter)} on ${second}, so the wallet is active on two of ${name}'s ${p.chains.length} chains.`,
+        text: sameFamily(second, startChain)
+          ? `Repeat the core action with ${money(quarter)} on ${second}, so the wallet is active on two of ${name}'s ${p.chains.length} chains.`
+          : `Repeat the core action with ${money(quarter)} on ${second} from a separate ${second} wallet (a different kind of chain), so your activity spans two of ${name}'s ${p.chains.length} chains.`,
         cost: `${money(quarter)} of new capital and about ${money(gasFor(second) * 2)} of gas on ${second}`,
         time: '10 minutes, in the second week',
       },
       gasUsd: gasFor(second) * 2,
       extraCapital: quarter,
+      exitGasUsd: gasFor(second),
+      secondChain: second,
     };
   }
   return plain({ text: `Vote or sign in once on ${name}'s own governance or community page if it has one, and keep the record.`, ...base });
@@ -680,7 +708,7 @@ function deepenFor(p: SnapshotProtocol, startChain: string): { step: FarmStep; g
 /** The weekly qualifying action for a category, in the words of the action itself. */
 function weeklyVerbFor(p: SnapshotProtocol): string {
   const c = (p.category ?? '').toLowerCase();
-  if (c.includes('lend') || c.includes('cdp')) return 'a supply top-up or a small borrow rebalance';
+  if (c.includes('lend') || isColl(c)) return 'a supply top-up or a small borrow rebalance';
   if (c.includes('dex')) return 'a swap through the pool or an LP rebalance';
   if (c.includes('bridge')) return 'a small bridge run in either direction';
   if (c.includes('staking') || c.includes('restak')) return 'a stake top-up, however small';
@@ -702,13 +730,17 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const twice = growthPct >= 20;
-  const weeklyCost = Math.max(0.5, gas * 2) * (twice ? 2 : 1);
-  const weeks = Math.max(4, Math.round(hold / 7));
+  const cat = (p.category ?? '').toLowerCase();
+  // A bridge transaction touches two chains: its pair cost is the origin's gas plus the destination's.
+  const pairGas = cat.includes('bridge') ? gasFor(bridgeOriginFor(p, chain)) + gas : gas * 2;
+  const weeklyCost = pairGas * (twice ? 2 : 1);
+  const weeks = Math.max(3, Math.round(hold / 7));
   const deep = deepenFor(p, chain);
+  const totalCapital = capital + deep.extraCapital;
   // The plan's gas total is the sum of its own steps: setup (step 1), the core action (step 2,
   // two transactions), the deepening step at ITS chain's price (step 3), the weekly cadence
   // (step 4) and one exit transaction (step 6). Nothing is priced on a chain it does not use.
-  const totalGas = gas + gas * 2 + deep.gasUsd + weeklyCost * weeks + gas;
+  const totalGas = gas + pairGas + deep.gasUsd + weeklyCost * weeks + gas + deep.exitGasUsd;
   const core = actionFor(p, capital, chain) + (p.chains.length > 1
     ? chain !== home
       ? ` Its home chain is ${home}, but the same position on ${chain} costs about ${money(gas)} a transaction instead of ${money(gasFor(home))}, so the plan runs there.`
@@ -719,7 +751,6 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
     : growthPct <= -20
       ? `Repeat the qualifying action once a week, kept small while its TVL is falling (${weeklyVerbFor(p)}), so the wallet never looks one-and-done.`
       : `Repeat one qualifying action every week (${weeklyVerbFor(p)}) so the wallet never looks one-and-done.`;
-  const cat = (p.category ?? '').toLowerCase();
   const holdStep: FarmStep = cat.includes('bridge')
     ? {
         text: `Keep crossing small amounts through ${p.name} every couple of weeks for ${hold} days; a bridge holds no position, so regular traffic in both directions is the record.`,
@@ -729,21 +760,21 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
     : cat.includes('insurance')
       ? {
           text: `Keep the cover until it expires; a policy held to term is the whole record, and cancelling early is the one move that erases it.`,
-          cost: `the ${money(capital)} premium is spent either way`,
+          cost: `the ${money(totalCapital)} premium total is spent either way`,
           time: 'until the policy expires',
         }
       : cat.includes('staking') || cat.includes('restak')
         ? {
             text: `Hold the stake for at least ${hold} days so the activity is counted in more than one weekly snapshot; if you exit afterwards, start the unstake early, because unbonding takes days, not minutes.`,
-            cost: `the ${money(capital)} stays staked`,
+            cost: `the ${money(totalCapital)} stays staked`,
             time: `${hold} days, plus the unbonding period at exit`,
           }
         : {
             text: `Hold the position for at least ${hold} days so the activity is counted in more than one weekly snapshot.`,
-            cost: `the ${money(capital)} stays in the position`,
+            cost: `the ${money(totalCapital)} stays in the position`,
             time: `${hold} days`,
           };
-  const exitLine = cat.includes('lend') || cat.includes('cdp')
+  const exitLine = cat.includes('lend') || isColl(cat)
     ? 'Repay what you borrowed before you withdraw collateral, or the exit will fail.'
     : cat.includes('dex')
       ? 'Remove the LP position and check what impermanent loss did to the pair before you count the result.'
@@ -751,17 +782,19 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
         ? 'Start the unstake in time for the unbonding period; do not expect the funds back the same day.'
         : 'Then write the wallet, dates and transactions into a farm log.';
   const exitCost = cat.includes('insurance')
-    ? `across the whole plan about ${money(totalGas)} of gas is spent for good, exit included; the ${money(capital)} premium does not come back — it bought the cover`
-    : `across the whole plan about ${money(totalGas)} of gas is spent for good, exit included; the ${money(capital + deep.extraCapital)} of capital comes back if prices stand still`;
+    ? `across the whole plan about ${money(totalGas)} of gas is spent for good, exit included; the ${money(totalCapital)} premium total does not come back — it bought the cover`
+    : `across the whole plan about ${money(totalGas)} of gas is spent for good, exit included; the ${money(totalCapital)} of capital comes back if prices stand still`;
   return [
     {
-      text: `Fund one wallet on ${chain} with ${money(capital)} to farm with, plus about ${money(totalGas)} of gas money kept beside it — the whole plan's gas, budgeted up front — and keep its seed phrase offline.`,
+      text: deep.extraCapital > 0
+        ? `Fund a wallet on ${chain} with ${money(capital)} (plus ${money(deep.extraCapital)} for the ${deep.secondChain} leg) and about ${money(totalGas)} of gas for the whole plan, budgeted up front, and keep its seed phrase offline.`
+        : `Fund one wallet on ${chain} with ${money(capital)} to farm with, plus about ${money(totalGas)} of gas money kept beside it — the whole plan's gas, budgeted up front — and keep its seed phrase offline.`,
       cost: `about ${money(gas)} of gas to fund and set up`,
       time: '10 minutes',
     },
     {
       text: core,
-      cost: `${money(capital)} of capital and about ${money(gas * 2)} of gas`,
+      cost: `${money(capital)} of capital and about ${money(pairGas)} of gas`,
       time: '15 minutes to set up',
     },
     deep.step,
