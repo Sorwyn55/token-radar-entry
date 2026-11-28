@@ -12,10 +12,24 @@
 //                         that category, shrunk toward the all-category median with weight
 //                         n / (n + SHRINK_K), so a category priced by three protocols leans on the
 //                         market-wide figure and one priced by fifteen stands on its own.
+//   size                = clamp((tvl / median calibration TVL) ^ (size_slope x SIZE_DAMP),
+//                         0.25, 2.5), where size_slope is the log-log regression slope of
+//                         multiple on TVL across the calibration set (about -0.42 in this
+//                         snapshot: the market pays far less per TVL dollar for big protocols).
+//                         The damping halves it, because a category's median already carries
+//                         part of its typical size; the size factor prices the rest.
 //   momentum            = 1 + clamp(change_7d, -50, +100) / 100 x MOMENTUM_WEIGHT
 //   maturity            = 0.75 + 0.45 x min(age_days, 1460) / 1460   (age unknown: 365 days)
 //   breadth             = 1 + 0.03 x min(chains - 1, 5)
-//   implied_value_usd   = round(tvl_usd x multiple x momentum x maturity x breadth)
+//   implied_value_usd   = round(tvl_usd x multiple x size x momentum x maturity x breadth)
+//
+// The board also carries a value band per row: the same product with the category's first and
+// third quartile multiples (shrunk the same way) in place of the median. The band is the honest
+// spread of what live peers actually fetched, not a confidence trick.
+//
+// And a launch-likelihood score (0-100), kept apart from value: a weighted blend of the row's TVL
+// percentile among pre-token protocols, its 7-day growth, its tokenless age and its chain count.
+// It answers "how soon might this move", never "what is it worth", and it moves no row's rank.
 //
 // Every factor is a snapshot field or a statistic of snapshot fields; the same function scores
 // every row, and the dashboard prints each row's factors so a reader can recompute its value.
@@ -55,6 +69,9 @@ export interface ModelConstants {
   unknown_age_days: number;
   breadth_per_chain: number;
   breadth_max_chains: number;
+  size_damp: number;
+  size_factor_min: number;
+  size_factor_max: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -68,10 +85,13 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
   breadth_per_chain: 0.03,
   breadth_max_chains: 5,
+  size_damp: 0.5,
+  size_factor_min: 0.25,
+  size_factor_max: 2.5,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'calibrated-1';
+export const MODEL_VERSION = 'calibrated-2';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -85,6 +105,8 @@ export interface CalibrationRow {
   n: number;
   median_multiple: number;
   used_multiple: number;
+  q1_multiple: number;
+  q3_multiple: number;
 }
 
 /** A farm step: the action, what it costs, and how long it takes. */
@@ -110,11 +132,15 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  band_low_usd: number;
+  band_high_usd: number;
+  likelihood: number;
   model: {
     category: string | null;
     category_multiple: number;
     calibration_n: number;
     growth_pct: number;
+    size_multiplier: number;
     momentum_multiplier: number;
     maturity_multiplier: number;
     breadth_multiplier: number;
@@ -136,8 +162,12 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  band_low_usd: number;
+  band_high_usd: number;
+  likelihood: number;
   category_multiple: number;
   calibration_n: number;
+  size_multiplier: number;
   momentum_multiplier: number;
   maturity_multiplier: number;
   breadth_multiplier: number;
@@ -165,6 +195,8 @@ export interface RadarData {
   model: ModelConstants;
   model_version: string;
   global_multiple: number;
+  size_slope: number;
+  size_ref_tvl_usd: number;
   calibration: CalibrationRow[];
   protocols_scanned: number;
   watchlist_size: number;
@@ -207,43 +239,94 @@ function median(values: number[]): number {
   return s.length % 2 === 1 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
 }
 
+/** A quantile of a sorted-ascending array, by linear interpolation between closest ranks. */
+function quantile(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0]!;
+  const pos = q * (sorted.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sorted[lo]!;
+  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
+}
+
+/** The calibration the model prices from: per-category multiples with their spread, and the size law. */
+export interface Calibration {
+  global: number;
+  globalQ1: number;
+  globalQ3: number;
+  byCategory: Map<string, CalibrationRow>;
+  /** The log-log OLS slope of multiple on TVL across the calibration set (negative: size is discounted). */
+  sizeSlope: number;
+  /** The calibration set's median TVL: the size factor's pivot, where it equals 1. */
+  sizeRefTvl: number;
+}
+
 /**
  * The calibration: for each category, the median market-cap-to-TVL multiple of the snapshot's
- * live-token protocols in it, shrunk toward the all-category median. A protocol with no live
- * comparable in its category is priced at the global median and says so (calibration_n 0).
+ * live-token protocols in it, shrunk toward the all-category median; the first and third
+ * quartiles, shrunk the same way, give the value band. The size law is fitted on the same set:
+ * an ordinary-least-squares line of log10(multiple) on log10(TVL). A protocol with no live
+ * comparable in its category is priced at the global figures and says so (calibration_n 0).
  */
-export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): { global: number; byCategory: Map<string, CalibrationRow> } {
+export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Calibration {
   const ratios: number[] = [];
   const perCategory = new Map<string, number[]>();
+  const points: { x: number; y: number }[] = [];
+  const calTvls: number[] = [];
   for (const p of snapshot.protocols) {
     if (p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
     const ratio = Math.min(5, Math.max(0.005, p.mcap_usd / p.tvl_usd));
     ratios.push(ratio);
+    points.push({ x: Math.log10(p.tvl_usd), y: Math.log10(ratio) });
+    calTvls.push(p.tvl_usd);
     const key = p.category ?? '(none)';
     const list = perCategory.get(key);
     if (list === undefined) perCategory.set(key, [ratio]);
     else list.push(ratio);
   }
+  const sortedRatios = [...ratios].sort((a, b) => a - b);
   const global = ratios.length > 0 ? median(ratios) : 0.15;
+  const globalQ1 = ratios.length > 0 ? quantile(sortedRatios, 0.25) : global / 2;
+  const globalQ3 = ratios.length > 0 ? quantile(sortedRatios, 0.75) : global * 2;
+  const shrink = (n: number, value: number, center: number): number => (n * value + model.shrink_k * center) / (n + model.shrink_k);
   const byCategory = new Map<string, CalibrationRow>();
   for (const [category, list] of perCategory) {
-    const med = median(list);
-    const used = (list.length * med + model.shrink_k * global) / (list.length + model.shrink_k);
-    byCategory.set(category, { category, n: list.length, median_multiple: round4(med), used_multiple: round4(used) });
+    const s = [...list].sort((a, b) => a - b);
+    byCategory.set(category, {
+      category,
+      n: list.length,
+      median_multiple: round4(median(list)),
+      used_multiple: round4(shrink(list.length, median(list), global)),
+      q1_multiple: round4(shrink(list.length, quantile(s, 0.25), globalQ1)),
+      q3_multiple: round4(shrink(list.length, quantile(s, 0.75), globalQ3)),
+    });
   }
-  return { global: round4(global), byCategory };
+  let sizeSlope = 0;
+  if (points.length >= 8) {
+    const mx = points.reduce((a, c) => a + c.x, 0) / points.length;
+    const my = points.reduce((a, c) => a + c.y, 0) / points.length;
+    let sxy = 0;
+    let sxx = 0;
+    for (const c of points) { sxy += (c.x - mx) * (c.y - my); sxx += (c.x - mx) * (c.x - mx); }
+    if (sxx > 0) sizeSlope = sxy / sxx;
+  }
+  const sizeRefTvl = calTvls.length > 0 ? median(calTvls) : 1;
+  return { global: round4(global), globalQ1: round4(globalQ1), globalQ3: round4(globalQ3), byCategory, sizeSlope: round4(sizeSlope), sizeRefTvl };
 }
 
-/** The factors and the implied value one protocol gets under `model` and `calibration`. */
+/** The factors, the implied value and the value band one protocol gets under `model` and `calibration`. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   model: ModelConstants,
-  calibration: { global: number; byCategory: Map<string, CalibrationRow> },
-): { implied: number; multiple: number; calibrationN: number; growthPct: number; momentumMult: number; maturityMult: number; breadthMult: number; age: number | null } {
+  calibration: Calibration,
+): { implied: number; bandLow: number; bandHigh: number; multiple: number; calibrationN: number; growthPct: number; sizeMult: number; momentumMult: number; maturityMult: number; breadthMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const cal = calibration.byCategory.get(protocol.category ?? '(none)');
   const multiple = cal === undefined ? calibration.global : cal.used_multiple;
+  const multLow = cal === undefined ? calibration.globalQ1 : cal.q1_multiple;
+  const multHigh = cal === undefined ? calibration.globalQ3 : cal.q3_multiple;
   const calibrationN = cal === undefined ? 0 : cal.n;
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.momentum_cap_pct, Math.max(model.momentum_floor_pct, rawGrowth));
@@ -251,8 +334,28 @@ export function impliedValue(
   const ageForModel = age ?? model.unknown_age_days;
   const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
   const breadthMult = 1 + model.breadth_per_chain * Math.min(Math.max(protocol.chains.length - 1, 0), model.breadth_max_chains);
-  const implied = Math.max(1, Math.round(protocol.tvl_usd * multiple * momentumMult * maturityMult * breadthMult));
-  return { implied, multiple, calibrationN, growthPct, momentumMult, maturityMult, breadthMult, age };
+  const sizeRaw = Math.pow(protocol.tvl_usd / calibration.sizeRefTvl, calibration.sizeSlope * model.size_damp);
+  const sizeMult = Math.min(model.size_factor_max, Math.max(model.size_factor_min, sizeRaw));
+  const rest = sizeMult * momentumMult * maturityMult * breadthMult;
+  const implied = Math.max(1, Math.round(protocol.tvl_usd * multiple * rest));
+  const bandLow = Math.max(1, Math.round(protocol.tvl_usd * multLow * rest));
+  const bandHigh = Math.max(bandLow, Math.round(protocol.tvl_usd * multHigh * rest));
+  return { implied, bandLow, bandHigh, multiple, calibrationN, growthPct, sizeMult, momentumMult, maturityMult, breadthMult, age };
+}
+
+/**
+ * The launch-likelihood score (0-100): how soon a protocol looks likely to move, from its place
+ * in the pre-token universe. TVL percentile dominates (a launch needs something worth launching),
+ * then 7-day growth, then a tokenless record long enough to be real, then chain breadth. It is a
+ * radar heuristic printed next to value, never folded into it.
+ */
+export function launchLikelihood(p: SnapshotProtocol, growthPct: number, age: number | null, tvlPercentile: number, model: ModelConstants = MODEL): number {
+  const growthScore = Math.min(1, Math.max(0, (growthPct + 20) / 70));
+  const ageForModel = age ?? model.unknown_age_days;
+  const ageScore = Math.min(1, Math.max(0, ageForModel / model.maturity_days));
+  const breadthScore = Math.min(Math.max(p.chains.length - 1, 0), model.breadth_max_chains) / model.breadth_max_chains;
+  const score = 100 * (0.4 * tvlPercentile + 0.25 * growthScore + 0.2 * ageScore + 0.15 * breadthScore);
+  return Math.min(99, Math.max(1, Math.round(score)));
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -292,6 +395,16 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     .slice(0, EARLY_ROWS);
   for (const p of early) chosen.set(p.slug, p);
 
+  // TVL percentiles across the whole rankable pre-token universe: the likelihood score's yardstick.
+  const universeTvls = snapshot.protocols.filter(isRankable).map((p) => p.tvl_usd).sort((a, b) => a - b);
+  const tvlPercentile = (tvl: number): number => {
+    if (universeTvls.length <= 1) return 1;
+    let lo = 0;
+    let hi = universeTvls.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (universeTvls[mid]! < tvl) lo = mid + 1; else hi = mid; }
+    return lo / (universeTvls.length - 1);
+  };
+
   const scored = [...chosen.values()].map((p) => ({ p, ...impliedValue(p, snapshot.as_of, model, calibration) }));
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -309,17 +422,21 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     token_status: 'pre-token' as const,
     age_days: s.age,
     implied_value_usd: s.implied,
+    band_low_usd: s.bandLow,
+    band_high_usd: s.bandHigh,
+    likelihood: launchLikelihood(s.p, s.growthPct, s.age, tvlPercentile(s.p.tvl_usd), model),
     model: {
       category: s.p.category,
       category_multiple: round4(s.multiple),
       calibration_n: s.calibrationN,
       growth_pct: s.growthPct,
+      size_multiplier: round4(s.sizeMult),
       momentum_multiplier: round4(s.momentumMult),
       maturity_multiplier: round4(s.maturityMult),
       breadth_multiplier: round4(s.breadthMult),
       age_days: s.age,
     },
-    farm_steps: farmSteps(s.p, s.age).map(stepText),
+    farm_steps: farmSteps(s.p, s.age, s.growthPct).map(stepText),
   }));
 }
 
@@ -406,16 +523,37 @@ function deepenFor(p: SnapshotProtocol, chain: string): string {
   return `Vote or sign in once on ${name}'s own governance or community page if it has one, and keep the record.`;
 }
 
+/** The weekly qualifying action for a category, in the words of the action itself. */
+function weeklyVerbFor(p: SnapshotProtocol): string {
+  const c = (p.category ?? '').toLowerCase();
+  if (c.includes('lend') || c.includes('cdp')) return 'a supply top-up or a small borrow rebalance';
+  if (c.includes('dex')) return 'a swap through the pool or an LP rebalance';
+  if (c.includes('bridge')) return 'a small bridge run in either direction';
+  if (c.includes('staking') || c.includes('restak')) return 'a stake top-up, however small';
+  if (c.includes('perpetual') || c.includes('derivative') || c.includes('option')) return 'one small hedged trade';
+  if (c.includes('yield') || c.includes('curator') || c.includes('allocator')) return 'a vault deposit or a rewards claim-and-restake';
+  return 'a deposit, a claim or an interaction with the position';
+}
+
 /**
  * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
- * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
+ * the protocol's own record (category, chains, TVL, age, 7-day growth), never from a hand-written
+ * list of names.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: number = 0): FarmStep[] {
   const chain = chainOf(p);
   const gas = gasFor(chain);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const weekly = Math.max(0.5, gas * 2);
+  const core = actionFor(p, capital, chain) + (p.chains.length > 1
+    ? ` Start on ${chain}: of its ${p.chains.length} chains, that is where its record is deepest.`
+    : '');
+  const cadence = growthPct >= 20
+    ? `Repeat the qualifying action twice a week while its TVL is climbing this fast (${weeklyVerbFor(p)}), so the wallet never looks one-and-done.`
+    : growthPct <= -20
+      ? `Repeat the qualifying action once a week, kept small while its TVL is falling (${weeklyVerbFor(p)}), so the wallet never looks one-and-done.`
+      : `Repeat one qualifying action every week (${weeklyVerbFor(p)}) so the wallet never looks one-and-done.`;
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm with, and keep its seed phrase offline.`,
@@ -423,7 +561,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '5 minutes',
     },
     {
-      text: actionFor(p, capital, chain),
+      text: core,
       cost: `$${capital} of capital and about ${money(gas * 2)} of gas`,
       time: '15 minutes to set up',
     },
@@ -433,7 +571,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       time: '10 minutes, in the second week',
     },
     {
-      text: `Repeat one qualifying action every week (a deposit, a borrow, a swap or a claim) so the wallet never looks one-and-done.`,
+      text: cadence,
       cost: `about ${money(weekly)} of gas a week`,
       time: '10 minutes a week',
     },
@@ -482,8 +620,12 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    band_low_usd: row.band_low_usd,
+    band_high_usd: row.band_high_usd,
+    likelihood: row.likelihood,
     category_multiple: row.model.category_multiple,
     calibration_n: row.model.calibration_n,
+    size_multiplier: row.model.size_multiplier,
     momentum_multiplier: row.model.momentum_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     breadth_multiplier: row.model.breadth_multiplier,
@@ -506,6 +648,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     model,
     model_version: MODEL_VERSION,
     global_multiple: calibration.global,
+    size_slope: calibration.sizeSlope,
+    size_ref_tvl_usd: Math.round(calibration.sizeRefTvl),
     calibration: [...calibration.byCategory.values()].sort((a, b) => b.n - a.n || (a.category < b.category ? -1 : 1)),
     protocols_scanned: snapshot.protocols.length,
     watchlist_size: snapshot.watchlist.length,
