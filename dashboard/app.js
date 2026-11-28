@@ -88,7 +88,7 @@
         case 'age': return d * ((b.age_days === null ? -1 : b.age_days) - (a.age_days === null ? -1 : a.age_days));
         case 'multiple': return d * (b.category_multiple - a.category_multiple);
         case 'likelihood': return d * (b.likelihood - a.likelihood);
-        default: return d === 1 ? b.rank - a.rank : a.rank - b.rank;
+        default: return d === 1 ? a.rank - b.rank : b.rank - a.rank;
       }
     });
   }
@@ -162,6 +162,7 @@
     ctx.fillText('implied value', padL + 2, padT + 8);
     ctx.fillText('TVL', W - padR - 22, H - 8);
     scopeDots = [];
+    var labelQueue = [];
     rows.forEach(function (r) {
       var cx = X(Math.log10(r.tvl_usd)), cy = Y(Math.log10(r.implied_value_usd));
       var active = !!inList[r.slug];
@@ -170,11 +171,18 @@
       if (state.selected === r.slug) { ctx.fillStyle = '#eef7ee'; ctx.fill(); }
       else if (r.watchlist) { ctx.strokeStyle = active ? '#e8b34b' : '#5c4d26'; ctx.lineWidth = 1.6; ctx.stroke(); }
       else { ctx.fillStyle = active ? 'rgba(87,227,137,.75)' : 'rgba(87,227,137,.18)'; ctx.fill(); }
-      if (r.rank <= 3 && active) {
-        ctx.fillStyle = '#cfe6cf'; ctx.font = '10px ui-monospace,Menlo,Consolas,monospace';
-        if (cx > W - 170) { ctx.textAlign = 'right'; ctx.fillText(r.name, cx - 7, cy - 5); ctx.textAlign = 'left'; }
-        else ctx.fillText(r.name, cx + 7, cy - 5);
-      }
+      if (r.rank <= 3 && active) labelQueue.push({ name: r.name, cx: cx, cy: cy });
+    });
+    ctx.fillStyle = '#cfe6cf'; ctx.font = '10px ui-monospace,Menlo,Consolas,monospace';
+    var placed = [];
+    labelQueue.sort(function (a, b) { return a.cy - b.cy; }).forEach(function (L) {
+      // The top rows sit at the top edge: stack their labels downward from a safe top
+      // margin instead of upward, which pushed two of the three names off the canvas.
+      var ly = Math.max(12, L.cy - 5), guard = 0;
+      while (guard++ < 8 && placed.some(function (q) { return Math.abs(q.y - ly) < 11 && Math.abs(q.x - L.cx) < 170; })) ly += 11;
+      if (L.cx > W - 170) { ctx.textAlign = 'right'; ctx.fillText(L.name, L.cx - 7, ly); ctx.textAlign = 'left'; }
+      else ctx.fillText(L.name, L.cx + 7, ly);
+      placed.push({ x: L.cx, y: ly });
     });
   }
 
@@ -191,7 +199,7 @@
       s += '<tr data-slug="' + esc(r.slug) + '"' + (state.selected === r.slug ? ' class="sel"' : '') + '>' +
         '<td class="rank' + (r.rank <= 3 ? ' top' : '') + '">' + r.rank + '</td>' +
         '<td class="proto"><span class="name">' + esc(r.name) + '</span>' +
-        (r.watchlist ? '<span class="badge">WATCHLIST</span>' : '<span class="badge early">EARLY</span>') +
+        (r.watchlist ? '<span class="badge">WATCHLIST</span>' : r.origin === 'above' ? '<span class="badge">ABOVE FLOOR</span>' : '<span class="badge early">EARLY</span>') +
         '<div class="sub">' + esc(r.category || 'Uncategorised') + ' &middot; tokenless ' + fmtAge(r.age_days) + '</div></td>' +
         '<td>' + esc(r.chains.slice(0, 3).join(', ')) + (r.chains.length > 3 ? ' +' + (r.chains.length - 3) : '') + '</td>' +
         '<td class="r num">' + fmtUsd(r.tvl_usd) + '</td>' +
@@ -204,7 +212,7 @@
   }
 
   function factorBar(label, v, note, base) {
-    var w = Math.min(100, Math.max(2, Math.abs(Math.log10(Math.max(v, 0.01))) / 1.3 * 100));
+    var w = Math.min(100, Math.max(2, Math.abs(Math.log10(Math.max(v, 0.01) / (base === undefined ? 1 : base))) / 1.3 * 100));
     var cls = v >= (base === undefined ? 1 : base) ? 'up' : 'down';
     return '<div class="fbar"><span class="fl">' + esc(label) + '</span><span class="ftrack"><i class="' + cls + '" style="width:' + w.toFixed(0) + '%"></i></span>' +
       '<span class="fv num">x' + v.toFixed(2) + '</span><span class="fn">' + esc(note) + '</span></div>';
@@ -218,7 +226,7 @@
     var bandMark = Math.min(100, Math.max(0, (mid - lo) / (hi - lo) * 100)).toFixed(1);
     return '<section class="drawer" id="detail"><h2>' + esc(r.name) + '<button class="x" id="closex" title="Close">x</button></h2>' +
       '<p class="sub">Rank #' + r.rank + ' &middot; ' + esc(r.category || 'Uncategorised') + ' &middot; ' +
-      (r.watchlist ? 'on the snapshot watchlist' : 'early find below the $' + (DATA.floor_usd / 1e6) + 'M watchlist floor') +
+      (r.watchlist ? 'on the snapshot watchlist' : r.origin === 'above' ? 'above the $' + (DATA.floor_usd / 1e6) + 'M watchlist floor — the watchlist missed it' : 'early find below the $' + (DATA.floor_usd / 1e6) + 'M watchlist floor') +
       ' &middot; records no token</p>' +
       '<div class="cols"><div><h3>Why this value</h3><table class="kv">' +
       '<tr><td class="k">TVL (snapshot)</td><td class="num">' + fmtUsd(r.tvl_usd) + '</td></tr>' +
@@ -241,7 +249,7 @@
       '</div>' +
       '<p class="check">' + (drift < 0.01 ? 'Recomputed from the printed factors: ' + fmtUsd(recomputed) + ' — the board\'s figure, to rounding.' : 'Recomputed from the printed factors: ' + fmtUsd(recomputed) + '.') + '</p>' +
       '<h3>Live comparables</h3><table class="kv">' +
-      r.comps.map(function (c) { return '<tr><td class="k">' + esc(c.name) + '</td><td class="num">' + fmtUsd(c.mcap_usd) + ' &middot; ' + fmtMult(c.multiple) + '</td></tr>'; }).join('') +
+      r.comps.map(function (c) { return '<tr><td class="k">' + esc(c.name) + (c.category && c.category !== r.category ? ' <span class="sub">(cross-category: ' + esc(c.category) + ')</span>' : '') + '</td><td class="num">' + fmtUsd(c.tvl_usd) + ' TVL &middot; ' + fmtUsd(c.mcap_usd) + ' &middot; ' + fmtMult(c.multiple) + '</td></tr>'; }).join('') +
       '</table><p class="sub">The nearest trading protocols — same category first, then closest in TVL. The multiple above is priced from names like these, not from a formula in the abstract.</p>' +
       '<h3>Snapshot record</h3><table class="kv">' +
       '<tr><td class="k">First tracked</td><td>' + esc(r.listed_at || 'not recorded') + '</td></tr>' +
@@ -293,11 +301,18 @@
       '<h2>Backtest: leave-one-out over the live set</h2>' +
       '<p>Every live protocol\'s market cap was predicted by this model refitted <b>without that protocol</b> — the honest version of "would it have priced the launches that happened?". Over ' + v.n + ' live protocols:</p>' +
       '<table class="cal"><tbody>' +
-      '<tr><td>Median absolute error, this model</td><td class="r num">' + v.median_ape_pct.toFixed(1) + '%</td></tr>' +
-      '<tr><td>Median absolute error, naive baseline (TVL x market median, nothing else)</td><td class="r num">' + v.baseline_median_ape_pct.toFixed(1) + '%</td></tr>' +
+      '<tr><td>Median fold error, this model (typical prediction is off by this factor, either way)</td><td class="r num">' + v.median_fold_error.toFixed(2) + 'x</td></tr>' +
+      '<tr><td>Median fold error, naive baseline (TVL x market median, nothing else)</td><td class="r num">' + v.baseline_fold_error.toFixed(2) + 'x</td></tr>' +
+      '<tr><td>Median absolute percentage error, this model</td><td class="r num">' + v.median_ape_pct.toFixed(1) + '%</td></tr>' +
+      '<tr><td>Median absolute percentage error, naive baseline</td><td class="r num">' + v.baseline_median_ape_pct.toFixed(1) + '%</td></tr>' +
       '<tr><td>Actual market cap within 2x of the prediction</td><td class="r num">' + v.within_2x_pct.toFixed(1) + '%</td></tr>' +
-      '<tr><td>Actual market cap inside the printed Q1–Q3 band</td><td class="r num">' + v.band_coverage_pct.toFixed(1) + '%</td></tr></tbody></table>' +
-      '<p>Pricing a token from TVL alone is imprecise and the table says so; the claim is narrower — the full model beats the naive baseline on the snapshot\'s own evidence, and the band holds about the half of actuals an interquartile range should hold.</p>' +
+      '<tr><td>Actual market cap inside the printed Q1–Q3 band</td><td class="r num">' + v.band_coverage_pct.toFixed(1) + '%</td></tr>' +
+      '<tr><td>Ablation — fold error, category multiple only</td><td class="r num">' + v.ablation_fold_errors.category_only.toFixed(2) + 'x</td></tr>' +
+      '<tr><td>Ablation — fold error, category + size law</td><td class="r num">' + v.ablation_fold_errors.category_and_size.toFixed(2) + 'x</td></tr>' +
+      '<tr><td>Ablation — fold error, full model</td><td class="r num">' + v.ablation_fold_errors.full.toFixed(2) + 'x</td></tr></tbody></table>' +
+      '<p>Pricing a token from TVL alone is imprecise and the table says so. On the symmetric fold error the full model beats the naive baseline (' + v.median_fold_error.toFixed(2) + 'x against ' + v.baseline_fold_error.toFixed(2) + 'x); on plain percentage error the two are level (' + v.median_ape_pct.toFixed(1) + '% against ' + v.baseline_median_ape_pct.toFixed(1) + '%), and the band holds about the half of actuals an interquartile range should hold. ' +
+      'The ablation is printed because each layer should earn its place: the size law is what earns its keep (category alone is ' + v.ablation_fold_errors.category_only.toFixed(2) + 'x, adding size gives ' + v.ablation_fold_errors.category_and_size.toFixed(2) + 'x), while the three timing factors cost a little fold error (' + v.ablation_fold_errors.full.toFixed(2) + 'x) — they are kept because they encode launch-timing information a pricing backtest cannot see, and the trade is shown rather than hidden. ' +
+      'One caveat, stated plainly: for live protocols the maturity factor reads total tracked age, because the snapshot does not record when each token launched; on the board the same factor reads tokenless age, so the backtest flatters the maturity term slightly.</p>' +
       '<h2>What-if sandbox</h2><p>The board above is fixed, but the model\'s four judgement calls are not sacred. Move them and watch the top of the board re-rank; the official rows never change.</p>' +
       '<div class="sb">' +
       '<label>Shrinkage k (thin categories lean on the market) <input type="range" id="sb-k" min="0" max="20" step="1" value="' + m.shrink_k + '"><span class="num" id="sb-k-v">' + m.shrink_k + '</span></label>' +
@@ -332,17 +347,18 @@
     document.getElementById('sb-mat-v').textContent = mat;
     var m = DATA.model;
     var scored = rows.map(function (r) {
-      var cal = r.category ? calByCat[r.category] : undefined;
+      var cal = calByCat[r.category || '(none)'];
       var mult = cal ? Math.exp((cal.n * Math.log(cal.median_multiple) + k * Math.log(DATA.global_multiple)) / (cal.n + k)) : DATA.global_multiple;
       var ref = cal ? cal.ref_tvl_usd : DATA.size_ref_tvl_usd;
       var size = Math.min(m.size_factor_max, Math.max(m.size_factor_min, Math.pow(r.tvl_usd / ref, DATA.size_slope * sizeK)));
       var g = Math.min(m.momentum_cap_pct, Math.max(m.momentum_floor_pct, r.change_7d === null ? 0 : r.change_7d));
       var age = r.age_days === null ? m.unknown_age_days : r.age_days;
-      var value = r.tvl_usd * mult * size * (1 + g / 100 * mom) *
-        (m.maturity_floor + Math.min(Math.max(age, 0), m.maturity_days) / m.maturity_days * mat) *
+      var matFull = m.maturity_floor + Math.min(Math.max(age, 0), m.maturity_days) / m.maturity_days * mat;
+      var matF = 1 + (matFull - 1) * (m.maturity_range === 0 ? 0 : mat / m.maturity_range);
+      var value = r.tvl_usd * mult * size * (1 + g / 100 * mom) * matF *
         (1 + m.breadth_per_chain * Math.min(Math.max(r.chains.length - 1, 0), m.breadth_max_chains));
       return { r: r, value: value };
-    }).sort(function (a, b) { return b.value - a.value; }).slice(0, 15);
+    }).sort(function (a, b) { return b.value - a.value || (a.r.slug < b.r.slug ? -1 : a.r.slug > b.r.slug ? 1 : 0); }).slice(0, 15);
     var s = '<table class="cal"><thead><tr><th>What-if #</th><th>Protocol</th><th class="r">Implied value</th><th class="r">Official rank</th></tr></thead><tbody>';
     scored.forEach(function (x, i) {
       s += '<tr><td>' + (i + 1) + '</td><td>' + esc(x.r.name) + '</td><td class="r num">' + fmtUsd(Math.round(x.value)) + '</td><td class="r num">#' + x.r.rank + '</td></tr>';

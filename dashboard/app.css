@@ -121,7 +121,7 @@ td .sub.num{color:var(--faint);font-size:11px}
 .fbar .fn{color:var(--faint)}
 
 /* what-if sandbox */
-.sb{display:flex;flex-direction:column;gap:9px;margin:12px 0}
+.sb{display:flex;flex-direction:column;gap:9px;margin:12px 0}.sb button{align-self:flex-start}
 .sb label{color:var(--dim);font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .sb input[type="range"]{accent-color:var(--acc);width:220px}
 .sb .num{color:var(--ink);font-family:var(--mono);min-width:34px}
