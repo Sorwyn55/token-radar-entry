@@ -116,6 +116,12 @@ export interface CalibrationRow {
   ref_tvl_usd: number;
   /** The share of the category's snapshot protocols that already have a token, smoothed. */
   token_rate: number;
+  /** Effective peer count after blending sub-3-peer categories with TVL-nearest peers. */
+  effective_n: number;
+  /** Pre-shrinkage multiple (blended in log space when n < 3). */
+  blended_multiple: number;
+  /** Categories borrowed from to reach 3 effective peers, if n < 3. */
+  borrowed: string[];
 }
 
 /** A farm step: the action, what it costs, and how long it takes. */
@@ -372,19 +378,43 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
     const pre = preByCategory.get(key) ?? 0;
     tokenRates.set(key, round4((tok + 2) / (tok + pre + 4)));
   }
-  const byCategory = new Map<string, CalibrationRow>();
+  const rawCats = new Map<string, { n: number; med: number; q1: number; q3: number; refTvl: number }>();
   for (const [category, list] of perCategory) {
     const srt = [...list].sort((a, b) => a - b);
+    rawCats.set(category, { n: list.length, med: median(list), q1: quantile(srt, 0.25), q3: quantile(srt, 0.75), refTvl: median(perCategoryTvl.get(category)!) });
+  }
+  const byCategory = new Map<string, CalibrationRow>();
+  for (const [category, own] of rawCats) {
     const pre = preByCategory.get(category) ?? 0;
+    let wTot = own.n, wMed = own.n * Math.log(own.med), wQ1 = own.n * Math.log(own.q1), wQ3 = own.n * Math.log(own.q3);
+    const borrowed: string[] = [];
+    if (own.n < 3) {
+      let need = 3 - own.n;
+      const peers = [...rawCats.entries()]
+        .filter(([k]) => k !== category)
+        .map(([k, v]) => ({ k, v, d: Math.abs(Math.log10(v.refTvl / own.refTvl)) }))
+        .sort((a, b) => a.d - b.d || b.v.n - a.v.n || (a.k < b.k ? -1 : 1));
+      for (const p of peers) {
+        if (need <= 0) break;
+        const take = Math.min(need, p.v.n);
+        wMed += take * Math.log(p.v.med); wQ1 += take * Math.log(p.v.q1); wQ3 += take * Math.log(p.v.q3);
+        wTot += take; need -= take;
+        borrowed.push(`${p.k} (+${take})`);
+      }
+    }
+    const bMed = Math.exp(wMed / wTot), bQ1 = Math.exp(wQ1 / wTot), bQ3 = Math.exp(wQ3 / wTot);
     byCategory.set(category, {
       category,
-      n: list.length,
-      median_multiple: round4(median(list)),
-      used_multiple: round4(shrinkLog(list.length, median(list), global)),
-      q1_multiple: round4(shrinkLog(list.length, quantile(srt, 0.25), globalQ1)),
-      q3_multiple: round4(shrinkLog(list.length, quantile(srt, 0.75), globalQ3)),
-      ref_tvl_usd: Math.round(median(perCategoryTvl.get(category)!)),
-      token_rate: tokenRates.get(category) ?? round4((list.length + 2) / (list.length + pre + 4)),
+      n: own.n,
+      median_multiple: round4(own.med),
+      used_multiple: round4(shrinkLog(wTot, bMed, global)),
+      q1_multiple: round4(shrinkLog(wTot, bQ1, globalQ1)),
+      q3_multiple: round4(shrinkLog(wTot, bQ3, globalQ3)),
+      ref_tvl_usd: Math.round(own.refTvl),
+      token_rate: tokenRates.get(category) ?? round4((own.n + 2) / (own.n + pre + 4)),
+      effective_n: wTot,
+      blended_multiple: round4(bMed),
+      borrowed,
     });
   }
   // The size law, within category: demean log TVL and log multiple per category, then pool.

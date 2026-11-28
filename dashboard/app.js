@@ -288,8 +288,7 @@
       '<p>The board\'s one question is narrow: <b>if this protocol issued a token today and the market priced it the way it prices its live peers, ' +
       'what would that token be worth?</b> The answer uses only figures in the sealed snapshot (DefiLlama via ' + esc(DATA.source) + ', as of ' + esc(DATA.as_of) + '):</p>' +
       '<ul><li><b>Category multiple.</b> For each category, the median market-cap / TVL across the snapshot\'s live-token protocols in it, CEX excluded. ' +
-      'Thin categories are shrunk toward the market-wide median (' + fmtMult(DATA.global_multiple) + ') with weight n / (n + ' + m.shrink_k + '), and the shrinkage is <b>geometric</b> (in log space): ' +
-      'multiples span three orders of magnitude, so in linear space one 3x outlier in a category of one live name dragged its used multiple to 0.61x; in log space the same evidence gives 0.35x.</li>' +
+      'Categories with fewer than 3 live peers are first blended in log space with the TVL-nearest categories until effective peer count reaches 3 (shown in the Calibration table), then shrunk geometrically toward the market-wide median (' + fmtMult(DATA.global_multiple) + ') with weight n_eff / (n_eff + ' + m.shrink_k + ').</li>' +
       '<li><b>Size.</b> The size law is fitted <b>within category</b>: log multiple is regressed on log TVL after each category\'s own mean is removed, giving a slope of ' + DATA.size_slope.toFixed(2) + '. ' +
       'A row\'s factor is (its TVL / its category\'s median live TVL) raised to that slope, clamped to x' + m.size_factor_min + '–x' + m.size_factor_max + ': being big for your category is discounted; merely being in a big category is not.</li>' +
       '<li><b>Momentum (fitted via LOO grid).</b> 1 + clamp(7d TVL change, ' + m.momentum_floor_pct + '%, +' + m.momentum_cap_pct + '%) x <b>' + m.momentum_weight + '</b>' + (m.momentum_weight === 0 ? ' (fitted to 0 by cross-validation)' : '') + ': fitted over 252 grid points on the 119 live protocols to minimise median fold error.</li>' +
@@ -324,9 +323,9 @@
       '<p>The board starts from the ' + DATA.watchlist_size + ' watchlist protocols, adds every pre-token protocol above the ' + fmtUsd(DATA.floor_usd) + ' floor the watchlist missed, ' +
       'and then the largest pre-token protocols below it — excluding canonical bridges, bridge products and liquid-staking products, which are records of assets that already trade, not launches. ' +
       'Say a protocol <b>records</b> no token, never that it has none: the snapshot is a record, not proof.</p>' +
-      '<h2>Calibration, from this snapshot</h2><table class="cal"><thead><tr><th>Category</th><th class="r">Live names</th><th class="r">Median mcap / TVL</th><th class="r">Multiple used</th><th class="r">Band Q1</th><th class="r">Band Q3</th><th class="r">Median live TVL</th><th class="r">Token rate</th></tr></thead><tbody>';
+      '<h2>Calibration, from this snapshot</h2><table class="cal"><thead><tr><th>Category</th><th class="r">Live names</th><th class="r">Median mcap / TVL</th><th class="r">Multiple used</th><th class="r">Band Q1</th><th class="r">Band Q3</th><th class="r">Median live TVL</th><th class="r">Token rate</th><th>Blended from</th></tr></thead><tbody>';
     DATA.calibration.forEach(function (c) {
-      s += '<tr><td>' + esc(c.category) + '</td><td class="r num">' + c.n + '</td><td class="r num">' + fmtMult(c.median_multiple) + '</td><td class="r num">' + fmtMult(c.used_multiple) + '</td><td class="r num">' + fmtMult(c.q1_multiple) + '</td><td class="r num">' + fmtMult(c.q3_multiple) + '</td><td class="r num">' + fmtUsd(c.ref_tvl_usd) + '</td><td class="r num">' + Math.round(c.token_rate * 100) + '%</td></tr>';
+      s += '<tr><td>' + esc(c.category) + '</td><td class="r num">' + c.n + '</td><td class="r num">' + fmtMult(c.median_multiple) + '</td><td class="r num">' + fmtMult(c.used_multiple) + '</td><td class="r num">' + fmtMult(c.q1_multiple) + '</td><td class="r num">' + fmtMult(c.q3_multiple) + '</td><td class="r num">' + fmtUsd(c.ref_tvl_usd) + '</td><td class="r num">' + Math.round(c.token_rate * 100) + '%</td><td>' + esc(c.borrowed && c.borrowed.length ? c.borrowed.join(', ') : '—') + '</td></tr>';
     });
     return s + '</tbody></table></div>';
   }
@@ -348,7 +347,9 @@
     var m = DATA.model;
     var scored = rows.map(function (r) {
       var cal = calByCat[r.category || '(none)'];
-      var mult = cal ? Math.exp((cal.n * Math.log(cal.median_multiple) + k * Math.log(DATA.global_multiple)) / (cal.n + k)) : DATA.global_multiple;
+      var effN = cal ? cal.effective_n : 0;
+      var baseM = cal ? cal.blended_multiple : DATA.global_multiple;
+      var mult = cal ? Math.exp((effN * Math.log(baseM) + k * Math.log(DATA.global_multiple)) / (effN + k)) : DATA.global_multiple;
       var ref = cal ? cal.ref_tvl_usd : DATA.size_ref_tvl_usd;
       var size = Math.min(m.size_factor_max, Math.max(m.size_factor_min, Math.pow(r.tvl_usd / ref, DATA.size_slope * sizeK)));
       var g = Math.min(m.momentum_cap_pct, Math.max(m.momentum_floor_pct, r.change_7d === null ? 0 : r.change_7d));
