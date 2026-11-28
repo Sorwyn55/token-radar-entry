@@ -188,11 +188,11 @@
 
   function boardTable(list) {
     if (list.length === 0) return '<div class="empty">No protocol matches those filters. Loosen one and the radar sweeps again.</div>';
-    function th(key, label, cls) {
-      var arrow = state.sort === key ? (state.dir === -1 ? ' \u25bc' : ' \u25b2') : '';
+    function th(key, label, cls, noArrow) {
+      var arrow = !noArrow && state.sort === key ? (state.dir === -1 ? ' \u25bc' : ' \u25b2') : '';
       return '<th class="' + (cls || '') + ' sortable" data-sort="' + key + '" title="Click to sort">' + label + arrow + '</th>';
     }
-    var s = '<table class="board"><thead><tr>' + th('value', '#', '') + '<th>Protocol</th><th>Chains</th>' +
+    var s = '<table class="board"><thead><tr>' + th('value', '#', '', true) + '<th>Protocol</th><th>Chains</th>' +
       th('tvl', 'TVL', 'r') + th('growth', '7d', 'r') + th('value', 'Implied value', 'r') +
       th('likelihood', 'Launch likelihood', 'r') + th('multiple', 'Multiple', 'r') + '</tr></thead><tbody>';
     list.forEach(function (r) {
@@ -223,7 +223,7 @@
     var drift = Math.abs(recomputed - r.implied_value_usd) / r.implied_value_usd;
     var steps = r.farm_steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('');
     var lo = Math.log10(Math.max(r.band_low_usd, 1)), hi = Math.log10(Math.max(r.band_high_usd, 2)), mid = Math.log10(r.implied_value_usd);
-    var bandMark = Math.min(100, Math.max(0, (mid - lo) / (hi - lo) * 100)).toFixed(1);
+    var bandMark = (hi > lo ? Math.min(100, Math.max(0, (mid - lo) / (hi - lo) * 100)) : 50).toFixed(1);
     return '<section class="drawer" id="detail"><h2>' + esc(r.name) + '<button class="x" id="closex" title="Close">x</button></h2>' +
       '<p class="sub">Rank #' + r.rank + ' &middot; ' + esc(r.category || 'Uncategorised') + ' &middot; ' +
       (r.watchlist ? 'on the snapshot watchlist' : r.origin === 'above' ? 'above the $' + (DATA.floor_usd / 1e6) + 'M watchlist floor — the watchlist missed it' : 'early find below the $' + (DATA.floor_usd / 1e6) + 'M watchlist floor') +
@@ -353,7 +353,7 @@
       var size = Math.min(m.size_factor_max, Math.max(m.size_factor_min, Math.pow(r.tvl_usd / ref, DATA.size_slope * sizeK)));
       var g = Math.min(m.momentum_cap_pct, Math.max(m.momentum_floor_pct, r.change_7d === null ? 0 : r.change_7d));
       var age = r.age_days === null ? m.unknown_age_days : r.age_days;
-      var matFull = m.maturity_floor + Math.min(Math.max(age, 0), m.maturity_days) / m.maturity_days * mat;
+      var matFull = m.maturity_floor + Math.min(Math.max(age, 0), m.maturity_days) / m.maturity_days * m.maturity_range;
       var matF = 1 + (matFull - 1) * (m.maturity_range === 0 ? 0 : mat / m.maturity_range);
       var value = r.tvl_usd * mult * size * (1 + g / 100 * mom) * matF *
         (1 + m.breadth_per_chain * Math.min(Math.max(r.chains.length - 1, 0), m.breadth_max_chains));
@@ -505,13 +505,13 @@
   }
 
   function exportCsv() {
-    var head = 'rank,protocol,slug,category,chains,tvl_usd,change_7d_pct,implied_value_usd,band_low_usd,band_high_usd,launch_likelihood,age_days,category_multiple,size_multiplier,momentum_multiplier,maturity_multiplier,breadth_multiplier,watchlist';
+    var head = 'rank,protocol,slug,category,chains,tvl_usd,change_7d_pct,implied_value_usd,band_low_usd,band_high_usd,launch_likelihood,age_days,category_multiple,size_multiplier,momentum_multiplier,maturity_multiplier,breadth_multiplier,watchlist,origin';
     var lines = filtered().map(function (r) {
       function q(v) { v = String(v === null || v === undefined ? '' : v); return /[",]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
       return [r.rank, q(r.name), r.slug, q(r.category || ''), q(r.chains.join('; ')), r.tvl_usd,
         r.change_7d === null ? '' : r.change_7d.toFixed(2), r.implied_value_usd, r.band_low_usd, r.band_high_usd,
         r.likelihood, r.age_days === null ? '' : r.age_days, r.category_multiple, r.size_multiplier, r.momentum_multiplier,
-        r.maturity_multiplier, r.breadth_multiplier, r.watchlist ? 'yes' : 'no'].join(',');
+        r.maturity_multiplier, r.breadth_multiplier, r.watchlist ? 'yes' : 'no', r.origin].join(',');
     });
     var blob = new Blob([head + '\n' + lines.join('\n') + '\n'], { type: 'text/csv' });
     var a = document.createElement('a');

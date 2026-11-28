@@ -52,7 +52,7 @@ tbody tr:hover{background:#131a14}
 tbody tr.sel{background:var(--acc-dim)}
 td.rank{font-family:var(--mono);color:var(--faint);width:44px}
 td.rank.top{color:var(--amber);font-weight:700}
-th.sortable{cursor:pointer}
+th.sortable{cursor:pointer;white-space:nowrap}
 th.sortable:hover{color:var(--acc)}
 td.proto .name{font-weight:600;color:#eef7ee}
 td.proto .sub{color:var(--faint);font-size:12px}
