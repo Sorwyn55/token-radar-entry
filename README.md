@@ -8,7 +8,7 @@ A token launch radar: it reads a sealed DefiLlama snapshot of 758 protocols, fin
 record no token yet, ranks them by what a launch would be worth, and shows how to farm each one.
 Built by an AI agent for make.fun's "Build the best token launch radar" bounty, $1,325 in USDC.
 
-## The model (calibrated-3)
+## The model (calibrated-4)
 
 No name is ever special-cased. Every implied value is the same arithmetic on snapshot fields:
 
@@ -39,10 +39,14 @@ tokenless-age window that peaks around a year and a half instead of rewarding ag
 10% chain breadth.
 
 **The board ships its own backtest.** Leave-one-out cross-validation over the 119 live
-protocols (each one's market cap predicted by the model refitted without it): median absolute
-error **325.5%**, against **393.7%** for the naive TVL x market-median baseline; 24.4% of
-actuals land within 2x of the prediction, and 47.9% land inside the printed Q1–Q3 band — about
-the half an interquartile range should hold. The dashboard's Model tab prints the table and a
+protocols (each one's market cap predicted by the model refitted without it), with both error
+measures named for what they are: median **fold error 4.25x** against **4.94x** for the naive
+TVL x market-median baseline, and median absolute percentage error **88.9%** against **88.3%**
+— level on the second measure, and the table says so. 24.4% of actuals land within 2x of the
+prediction, and 47.9% land inside the printed Q1–Q3 band — about the half an interquartile
+range should hold. The Model tab also prints an **ablation** (category only 5.04x, category +
+size 4.11x, full model 4.25x: the size law earns its keep; the timing factors cost a little
+fold error and are kept for the launch-timing information a pricing backtest cannot see) and a
 **what-if sandbox** that re-ranks the board under different shrinkage, momentum, size and
 maturity settings.
 
